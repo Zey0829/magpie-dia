@@ -37,7 +37,16 @@ for (const dir of dirs) {
   }
   const isBrowser = /msedge\.exe|chrome\.exe|chromium/i.test(name)
   if (!isBrowser) {
+    // 记录指向的进程已经不在了 —— 这条记录本身就是垃圾，删掉省得下一轮白探一次
     console.log(`skip ${pid}（不是浏览器，或已经退出）`)
+    if (!dry) {
+      try {
+        fs.rmSync(file, { force: true })
+        console.log(`removed stale ${path.basename(file)}`)
+      } catch {
+        // 删不掉就算了
+      }
+    }
     continue
   }
   if (dry) {

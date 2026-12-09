@@ -1,6 +1,9 @@
 # UI 差距清单（照现役插件的卡片增补）
 
-来源：维护者 2026-12-09 给的 5 张截图，已存 `docs/ui-refs/`（账号名都打过码）。
+来源：维护者 2026-12-09 给的 5 张界面截图（含账号行，已打码）。
+**截图不随仓库提供**——它们带界面里的账号痕迹，只在本地用于对照，看完即删。
+下面按「哪一处界面元素」描述，不依赖图片。
+该目录被 `.gitignore` 排除，**不会进公开仓库**，所以下文对截图的引用在 GitHub 上看不到原图。
 对照对象：影刀 ShadowBot（`@baijiu666/magpie-shadowbot`）、MonkeyCode（`@magpie-community/opencode-*`）。
 
 ## 一、截图里圈出来的到底是什么
@@ -62,4 +65,4 @@
 | 6. 多账号 / 首选 | 宿主自带，登录两个账号后卡片上就会出现 | 宿主 JSON `accounts: 2` |
 
 验收记录（2026-12-09 本轮复跑）：`node scripts/check.mjs` → `检查通过：16 个源文件、7 个模型、0 个开关、3 种登录`（exit 0）；
-`node --test "tests/**/*.test.mjs"` → **124 pass / 0 fail**；重启（`-Target both`）后 `/v1/models` 仍有 7 条 `dia/…`。
+`node --test "tests/**/*.test.mjs"` → **125 pass / 0 fail**；重启（`-Target both`）后 `/v1/models` 仍有 7 条 `dia/…`。

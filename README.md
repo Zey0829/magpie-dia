@@ -124,13 +124,13 @@ src/private-capture.mjs 私密事件取样（只记事件名与字段名，不�
 ## 自检
 
 ```bash
-node --test "tests/**/*.test.mjs"   # 124 个用例（15 个文件）：AAD 布局、原生/纯 JS 一致、SSE 分帧与 CRLF、故障注入、桥接改写、整条链路、额度语义、风控闸、日志脱敏、宿主契约
+node --test "tests/**/*.test.mjs"   # 125 个用例（15 个文件）：AAD 布局、原生/纯 JS 一致、SSE 分帧与 CRLF、故障注入、桥接改写、整条链路、额度语义、风控闸、日志脱敏、宿主契约
 node scripts/check.mjs              # 发布前静态检查：16 个源文件、7 个模型、0 个开关、3 种登录
 ```
 
 两条命令都**不联网、不需要账号**，也是 CI 跑的两条（`.github/workflows/ci.yml`，Node 22 与 24）。
 本地复跑记录在 `docs/VERIFICATION.md`。用例数会随开发变化，**以命令输出为准**（上面是
-2026-12-09 18:17 的复跑结果）。
+2026-12-09 18:37 的复跑结果）。
 
 运行时：宿主 magpie 用 **Bun** 跑插件（本仓库在 Bun 1.4.4 下 `bun test` 通过），
 `package.json` 的 `engines` 只约束 Node —— 因为 `check` / `test` / `doctor` 都是 Node 脚本，

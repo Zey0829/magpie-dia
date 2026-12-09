@@ -1,9 +1,44 @@
 # 更新记录
 
+## 未发布 — 2026-12-09（开源协作文件 + 全仓脱敏）
+
+把仓库整理成「可以公开、别人能提 issue」的形态。没有推 GitHub，只做本地准备。
+
+- **issue 表单**（`.github/ISSUE_TEMPLATE/`）：
+  - `bug_report.yml` 收：magpie 宿主版本、插件版本、客户端、操作系统、**错误码（`dia_*`）**、
+    复现步骤、`doctor` 输出（已脱敏）、日志（已脱敏），外加三条必勾确认。
+    顶部醒目写 **不要贴 token、cookie、邮箱、完整回调地址**，并列了具体要删的字段。
+  - `feature_request.yml` 先说场景再要方案，并明说「不加开关」的立场。
+  - `config.yml` 放两条入口：先读 `ERROR-CODES.md`、先跑 `node scripts/doctor.mjs`。
+- **`PULL_REQUEST_TEMPLATE.md`**：要求贴真实命令输出、改行为必须带用例、确认没提交凭据与本机路径。
+- **`CONTRIBUTING.md`**：本地三条命令（`check.mjs` / `node --test` / `doctor.mjs`）、提交前全绿、
+  改行为带用例、不许做的事（加重试、编额度、把固定行为做成开关、测试打真上游、提交账号信息）、
+  代码风格（ESM、零运行时依赖、Bun 与 Node 双跑）。
+- **`SECURITY.md`**：非官方 + 私有协议 + 上游随时改版或风控；账号可能被限流/封号；
+  漏洞走 **GitHub Security Advisories** 私报，不开公开 issue 贴凭据；列出「算 / 不算」安全问题的分界。
+- **`NOTICE.md`**：两份第三方来源 `DaBinBinah/dia-bridge`（MIT, binbin ye）与
+  `huajiqaq/dia2api`（MIT, Dia2API contributors），加 `MYCF711/magpie-plugin-scaffold`（MIT，
+  `src/quota.mjs` 原样复用）；写清各自被复用了什么（协议常量、AAD 结构、额度端点线索、额度窗口守卫）；
+  以及**与 Dia / Atlassian / The Browser Company / Anthropic 无任何关联**。
+- **全仓脱敏**（逐处）：
+  - `docs/PROTOCOL.md`：两处本机参考副本绝对路径 → 「参考副本不在本仓库内，位置由 `DIA_REF_DIR`
+    指定（默认 `./.ref`）」，并说明这两份第三方项目本身公开、可自行 clone。
+  - `README.md`：`diff-vendor.mjs` 的默认路径改成 `./.ref`；安装命令里的本机绝对路径换成
+    `<本仓库路径>` 与 `github:Zey0829/magpie-dia`。
+  - `docs/VERIFICATION.md`：去掉宿主备份脚本路径与配置 SHA-256、进程 pid、临时脚本路径、
+    浏览器安装绝对路径、插件目录里的用户目录名；带姓名的授权记录改成「维护者授权」。
+  - `docs/ECOSYSTEM.md`：本机插件目录与解压副本目录改成通用说法。
+  - `docs/GAPS-AND-METHODS.md`：去掉子代理报告的本地 jsonl 路径（含内部会话编号）。
+  - `docs/UI-GAPS.md`：去掉宿主重启脚本的绝对路径、账号来源描述（QQ/Gmail）。
+  - 复查：参考截图逐张看过，账号名都已打码，没有邮箱或本机路径；**截图不进仓库，本地已删除**（`.gitignore` 仍挡着这个目录，防止误加）。
+    `smoke-report.json` 里仍有本机临时目录，但它被 `.gitignore` 排除，不会进仓库。
+    代码侧（`scripts/`）的参考副本路径也已改为 `DIA_REF_DIR` / `./.ref`。
+- **`README.md`**：新增「参与」一节，指向 `ERROR-CODES.md` / `CONTRIBUTING.md` / `SECURITY.md` / `NOTICE.md`。
+
 ## 未发布 — 2026-12-09（文档与仓库收口）
 
 只动文档与包元数据：`index.mjs`、`src/`、`tests/`、`scripts/` 一行没改。
-（本轮期间会话里的其他人还在改代码，用例数从 112 涨到 124；下面所有数字按当时的真实输出写。）
+（本轮期间会话里的其他人还在改代码，用例数从 112 涨到 125；下面所有数字按当时的真实输出写。）
 
 - **CI**：新增 `.github/workflows/ci.yml` —— push 与 PR 时在 Node 22、24 上跑
   `node scripts/check.mjs` 与 `node --test "tests/**/*.test.mjs"`。不引用任何密钥，没有发布步骤。
@@ -25,7 +60,7 @@
   标「本机实测」的才是我们自己发请求得到的（例如 `/signin/method` 返回的 SSO 地址）。
   `docs/VERIFICATION.md` 的静态核对栏同步改口。
 - **数字对齐真实输出**：`node scripts/check.mjs` → `16 个源文件、7 个模型、0 个开关、3 种登录`；
-  `node --test "tests/**/*.test.mjs"` → `124 pass / 0 fail`（2026-12-09 18:17）。文档里
+  `node --test "tests/**/*.test.mjs"` → `125 pass / 0 fail`（2026-12-09 18:37）。文档里
   105 / 112 / 14 源文件 / 100 条用例这类旧数字全部改对，并注明「以命令输出为准」；
   README 的文件清单补上漏掉的 `src/log.mjs`、`src/private-capture.mjs`。
 - **错误码补全两条 470**：`dia_banned`（470 `suspicious_activity`＝账号封禁，静默 24 小时）与
@@ -81,4 +116,4 @@
   429 映射到 `dia_rate_limited`；错误文案不再提已删的开关；`DIA_BROWSER_TIMEOUT_MS`；
   `magpie.providers`；文档三处越档改写。
 - 宿主内加载验收通过：`magpie plugin add` → 重启 → `dia (Dia, 7 models)`。
-- 用例：0.1.0 时 105 条（当前 124 条）：AAD 字节布局、原生与纯 JS 加密一致、SSE 分帧与 seq（含 CRLF）、故障注入（断流/丢帧/乱序/1MB/标签截断）、流式桥接改写的「任意切点结果不变」、整条链路（假 Dia 服务端验包+回密文）、额度语义、设备身份、错误分类、风控闸、日志脱敏、宿主契约。
+- 用例：0.1.0 时 105 条（当前 125 条）：AAD 字节布局、原生与纯 JS 加密一致、SSE 分帧与 seq（含 CRLF）、故障注入（断流/丢帧/乱序/1MB/标签截断）、流式桥接改写的「任意切点结果不变」、整条链路（假 Dia 服务端验包+回密文）、额度语义、设备身份、错误分类、风控闸、日志脱敏、宿主契约。

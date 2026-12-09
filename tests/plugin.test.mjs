@@ -1,7 +1,13 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import test from "node:test"
 
 import { DiaPlugin } from "../index.mjs"
+
+// 续期冷却会写进状态目录；用例不许碰用户真实的那一份。
+process.env.DIA_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dia-test-state-"))
 
 const hooks = await DiaPlugin({})
 
@@ -153,5 +159,27 @@ test("续期撞上 403 就进冷却：冷却期内不再发请求，也不会再
     return true
   })
   assert.equal(calls, 1, "冷却期内一个字节都不该发出去")
+  _testing.resetRuntime()
+})
+
+test("换一个新号不会被旧号的冷却挡住：冷却按账号分开记", async () => {
+  const { _testing } = await import("../index.mjs")
+  _testing.resetRuntime()
+  let calls = 0
+  const transport = {
+    async fetch() {
+      calls += 1
+      return new Response("cloudflare attention required", { status: 403 })
+    },
+  }
+  const plugin = await DiaPlugin({ transport })
+  await assert.rejects(() => plugin.auth.refresh({ access: "a", refresh: "OLD-TOKEN" }))
+  assert.equal(calls, 1)
+  // 旧号还在冷却里
+  await assert.rejects(() => plugin.auth.refresh({ access: "a", refresh: "OLD-TOKEN" }))
+  assert.equal(calls, 1)
+  // 新号应当照常去试一次，不被旧号的冷却连坐
+  await assert.rejects(() => plugin.auth.refresh({ access: "b", refresh: "NEW-TOKEN" }))
+  assert.equal(calls, 2, "新号要能发出去")
   _testing.resetRuntime()
 })

@@ -49,31 +49,56 @@ const STATE_DIR = process.env.DIA_STATE_DIR || path.join(os.homedir(), ".config"
 const KEY_TTL_MS = 20 * 60 * 1000
 
 /**
- * 续期冷却要落盘。
+ * 续期冷却要落盘，而且要**按账号分开记**。
  * magpie 的插件宿主很短命 —— 每次调用常常是新进程，进程内的闸门跨不过去，
  * 于是同一个号每八十秒被重试一次，每次还顺手拉起一台 520MB 的浏览器（2026-12-09 实测）。
- * 落盘之后，下一个宿主起来时第一件事就是读它，冷却期内一个字节都不发。
+ *
+ * 按账号分开的原因：冷却记的是「这个 refreshToken 刚被拒过」。合成一份的话，
+ * 换一个新号进来会直接被旧号的冷却挡住一小时 —— 那是最难查的一类问题。
+ * 键用 refreshToken 的指纹，不存 token 本身（这个文件在磁盘上）。
  */
-const REFRESH_BRAKE_FILE = () => path.join(STATE_DIR, "refresh-brake.json")
+const stateDirNow = () => process.env.DIA_STATE_DIR || STATE_DIR
+const REFRESH_BRAKE_FILE = () => path.join(stateDirNow(), "refresh-brake.json")
 
-function loadRefreshBrake() {
-  const brake = createRejectionBrake()
+function readBrakeLedger() {
   try {
     const raw = JSON.parse(readFileSync(REFRESH_BRAKE_FILE(), "utf8"))
-    brake.restore(raw)
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
   } catch {
-    // 第一次跑没有这个文件；坏了也当没有，不为一个缓存文件挡住续期
+    return {} // 没有、坏了、只读盘 —— 都当成「还没被拒过」
   }
-  return brake
 }
 
-function saveRefreshBrake(brake) {
+function writeBrakeLedger(ledger) {
   try {
-    mkdirSync(STATE_DIR, { recursive: true })
-    writeFileSync(REFRESH_BRAKE_FILE(), JSON.stringify(brake.state), { mode: 0o600 })
+    mkdirSync(stateDirNow(), { recursive: true })
+    writeFileSync(REFRESH_BRAKE_FILE(), JSON.stringify(ledger), { mode: 0o600 })
   } catch {
     // 只读盘也能跑：那就退化成进程内冷却
   }
+}
+
+/** 取这个账号的闸门：先看内存，再看盘，都没有就新建。 */
+function refreshBrakeFor(refreshToken) {
+  const key = fingerprint(String(refreshToken || ""))
+  let brake = runtime.refreshBrakes.get(key)
+  if (brake) return { key, brake }
+  brake = createRejectionBrake()
+  brake.restore(readBrakeLedger()[key])
+  runtime.refreshBrakes.set(key, brake)
+  return { key, brake }
+}
+
+function persistBrake(key, brake) {
+  const ledger = readBrakeLedger()
+  const state = brake.state
+  if (state.until > Date.now()) ledger[key] = state
+  else delete ledger[key]
+  // 顺手清掉早就过期的记录，别让这个文件越长越大
+  for (const [k, v] of Object.entries(ledger)) {
+    if (!(Number(v?.until) > Date.now())) delete ledger[k]
+  }
+  writeBrakeLedger(ledger)
 }
 
 /** 卡片右上角官网链接的唯一来源：package.json 的 magpie.providers.dia.website。
@@ -100,9 +125,9 @@ const runtime = {
   keys: new Map(), // token 指纹 → { sessionKey, kms, at }
   // 风控闸：被 470/403 拒过就安静一段时间，冷却期内一个字节都不发
   brake: createRejectionBrake(),
-  // 续期单独一道闸：续期走真浏览器通道，被拒一次就会连带拉起一台 520MB 的浏览器。
+  // 续期单独一道闸（按账号一份）：续期走真浏览器通道，被拒一次就会连带拉起一台 520MB 的浏览器。
   // 冷却期内直接失败返回，既不发请求，也不去拉浏览器。状态落盘，跨宿主生效。
-  refreshBrake: loadRefreshBrake(),
+  refreshBrakes: new Map(),
 }
 
 function device() {
@@ -794,15 +819,16 @@ export const DiaPlugin = async (input = {}) => {
       async refresh(auth) {
         if (!auth?.refresh) return undefined
         // 刚被拒过就先别试：续期排在真浏览器通道上，每重试一次就重新拉起一台浏览器去撞同一堵墙。
-        // 实测 18:52 那几分钟就是这样：四个宿主轮流续期，各自起一台。
-        const braked = runtime.refreshBrake.check()
+        // 实测 18:52–19:05 那几十分钟就是这样：每个短命宿主轮流续期，各自起一台。
+        const { key, brake } = refreshBrakeFor(auth.refresh)
+        const braked = brake.check()
         if (braked) {
           throw Object.assign(new Error(braked.message), { code: `dia_${braked.code}` })
         }
         try {
           const creds = await accounts().refresh(auth.refresh, { email: auth.accountId || "" })
-          runtime.refreshBrake.reset()
-          saveRefreshBrake(runtime.refreshBrake)
+          brake.reset()
+          persistBrake(key, brake)
           return {
             access: creds.access,
             refresh: creds.refresh || auth.refresh,
@@ -814,8 +840,8 @@ export const DiaPlugin = async (input = {}) => {
             throw Object.assign(new Error("Dia 登录已失效，请重新登录"), { signIn: "expired" })
           }
           if (err?.code === CODES.BLOCKED || err?.code === CODES.COUNTERABUSE || err?.code === CODES.BANNED) {
-            runtime.refreshBrake.trip(String(err.code).replace(/^dia_/, ""))
-            saveRefreshBrake(runtime.refreshBrake)
+            brake.trip(String(err.code).replace(/^dia_/, ""))
+            persistBrake(key, brake)
           }
           throw err
         }
@@ -850,7 +876,7 @@ export const DiaPlugin = async (input = {}) => {
             // 不能编 0%：那等于告诉路由「这个号满额」
             return { error: "没有正在运行的浏览器通道；聊过一次之后额度会自己读到。", windows: [] }
           }
-          // 注意：额度端点上的 470 不拿来触发 24 小时封禁闸。
+          // 注意：额度端点上的 470 不拿来触发封禁闸。
           // 同一个 470 在辅助端点上可能只是传输层判定，用它把一个号停一天代价太大；
           // 真的封了，聊天路径会自己撞上 470 并触发闸门。
           // 不能编 0%：那等于告诉路由「这个号满额」
@@ -880,7 +906,7 @@ export const DiaPlugin = async (input = {}) => {
 export const _testing = {
   resetRuntime() {
     runtime.brake.reset()
-    runtime.refreshBrake.reset()
+    runtime.refreshBrakes.clear()
     // 冷却已经落盘，用例之间要把它也清掉，否则下一个用例一上来就是「被拒过」
     try {
       rmSync(REFRESH_BRAKE_FILE(), { force: true })

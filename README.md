@@ -57,7 +57,7 @@ Dia 的聊天不是「发一个 HTTP 请求」那么简单，直连要同时过�
 | 情况 | 插件怎么做 |
 |---|---|
 | 收到 470 `counterabuse` | **一次就是一次，绝不换通道重试**。换条路再把同一单发一遍等于主动往封号上撞。然后**静默 10 分钟**：这期间一个字节都不发 |
-| 收到 470 `suspicious_activity`（账号被封） | 同样不重试；**静默 24 小时**并提示换号。这个等不会好 |
+| 收到 470 `suspicious_activity`（账号被封） | 同样不重试；**静默 60 分钟**并提示换号。这个等不会好 |
 | 被 Cloudflare 403（出口被封） | 同样不重试；**静默 3 分钟**（换个节点就能好）。连续被拒会叠加到最多 6 分钟 |
 | 单纯网络错误（连不上/断开） | 换另一条通道试一次，仅此一次 |
 | 自己测 | `scripts/doctor.mjs --probe` 有 10 分钟冷却：反复探测会被拒 |
@@ -116,7 +116,7 @@ src/usage.mjs          额度读取（subscription/v2/usage → trialLimit）
 src/quota.mjs          额度窗口构造守卫（来自 magpie-plugin-scaffold，MIT）
 src/browser-login.mjs  浏览器登录（官方页 → 读邮箱 → 拦回调）
 src/bridge-stream.mjs  流式桥接改写器（增量化，不再憋整条流）
-src/brake.mjs          风控闸（470 静默 10 分钟 / 403 静默 3 分钟 / 封禁静默 24 小时）
+src/brake.mjs          风控闸（470 静默 10 分钟 / 403 静默 3 分钟 / 封禁静默 60 分钟（落盘，按账号分开））
 src/errors.mjs         错误码与 Anthropic 信封
 src/log.mjs            一行一 JSON 的 stderr 日志（凭据字段打码）
 src/private-capture.mjs 私密事件取样（只记事件名与字段名，不记值）
@@ -143,9 +143,10 @@ node scripts/check.mjs              # 发布前静态检查：16 个源文件、
 
 | 症状 | 真正的原因 | 怎么办 |
 |---|---|---|
-| `dia_blocked`（403，Cloudflare「Attention Required」） | 出口 IP / 地区被 Dia 的 Cloudflare 策略挡了。本机实测：香港节点 403，换美国节点即通 | 换个节点（美国实测可用）。这是出口问题，不是插件问题 |
+| `dia_blocked`（403，Cloudflare「Attention Required」） | 出口 IP 被 Dia 的 Cloudflare 策略挡了。本机实测：某几个香港/台湾节点 403，换新加坡节点即通 | 换个节点。**换完必须把旧浏览器关掉**（`node scripts/cleanup-browsers.mjs`）—— 浏览器的代理隧道在连接那一刻就绑死了出口，不关它，`cf-ray` 还会是旧地区。另：同一个节点上 `curl` 403 而真浏览器 404 是正常现象，别拿 curl 判断节点好坏 |
 | `dia_counterabuse`（470） | 402 层过了，但被判成非官方客户端：通常是本机没有 Edge/Chrome（退回了纯 Node 通道），或浏览器没走代理 | 装 Edge/Chrome 或设 `DIA_CHROMIUM_BIN`；确认 Clash 的 7897 在监听（插件会自动探测并把浏览器指过去）。静默期内别再点 |
-| `dia_banned`（470 `suspicious_activity`） | 这个账号被上游封了 | 换账号。不是网络问题，等一下不会好；插件静默 24 小时 |
+| `dia_banned`（470 `suspicious_activity`） | 这个账号被上游标了 | 换账号。不是网络问题，等一下不会好；插件对该账号静默 60 分钟（按 refreshToken 记，落盘） |
+| 明明已经改好，还是不通 | 多半是上一个账号的冷却还没到点 | 跑 `node scripts/doctor.mjs`，它会说还要等多久、该删哪个文件；确定上游不拦了可以 `node scripts/cleanup-browsers.mjs --clear-brake` |
 | 登录页打不开 / 403 | 账号域同样在 Cloudflare 后面 | 同上，先解决出口 |
 | 登录后立刻又要求登录 | refreshToken 被服务端拒（400） | 重新走 SSO 登录；粘 token 时确认整段都在 |
 | 模型能回但工具不生效 | 客户端给的工具名不在上游白名单里（21 个），桥接也没接上 | 看 `docs/ERROR-CODES.md`；桥接是固定行为，不生效请提 issue |
@@ -188,7 +189,7 @@ node scripts/cleanup-browsers.mjs --dry
 
 | 变量 | 作用 |
 |---|---|
-| `DIA_STATE_DIR` | 状态目录（设备种子、CDP 端点），默认 `~/.config/magpie/dia` |
+| `DIA_STATE_DIR` | 状态目录（设备种子、CDP 端点、续期冷却），默认 `~/.config/magpie/dia` |
 | `DIA_BROWSER_TIMEOUT_MS` | 浏览器通道单次请求超时，默认 300000 |
 | `DIA_BROWSER_IDLE_MS` | 聊完之后浏览器多久自己收工，默认 600000（10 分钟）；设 `0` 表示一直留着 |
 | `DIA_CHROMIUM_BIN` | 指定用哪个浏览器（默认按 Chrome → Edge 顺序找） |

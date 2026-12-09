@@ -55,6 +55,23 @@ if (dia.length === 0) {
 const quotasFile = `${process.env.USERPROFILE || ""}/.config/magpie/plugin-auth.json`
 add("登录态文件", fs.existsSync(quotasFile), quotasFile)
 
+// 续期冷却：被 403/470 拒过之后，插件会安静一段时间（按账号记，落盘）。
+// 这一行是给「明明改好了怎么还是不通」准备的 —— 多半是冷却还没到点。
+const stateDir = process.env.DIA_STATE_DIR || path.join(os.homedir(), ".config", "magpie", "dia")
+const brakeFile = path.join(stateDir, "refresh-brake.json")
+try {
+  const ledger = JSON.parse(fs.readFileSync(brakeFile, "utf8"))
+  const live = Object.entries(ledger).filter(([, v]) => Number(v?.until) > Date.now())
+  if (live.length === 0) {
+    add("续期冷却", true, "没有生效中的冷却")
+  } else {
+    const waitMin = Math.ceil((Math.max(...live.map(([, v]) => Number(v.until))) - Date.now()) / 60000)
+    add("续期冷却", false, `${live.length} 个账号仍在冷却，最长还要 ${waitMin} 分钟（原因 ${live[0][1]?.reason}）；换号或改好后删掉 ${brakeFile}`)
+  }
+} catch {
+  add("续期冷却", true, "没有冷却记录")
+}
+
 // ⚠ 真对话会消耗额度，而且**反复探测会触发上游风控**（470）。所以限速：10 分钟一次。
 const STAMP = path.join(os.tmpdir(), "magpie-dia-last-probe.json")
 if (process.argv.includes("--probe") && dia.length > 0) {

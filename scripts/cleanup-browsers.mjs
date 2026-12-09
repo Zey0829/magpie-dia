@@ -1,10 +1,15 @@
 // 只清理**我们自己起过**的浏览器：认 cdp-endpoint.json 里记的 pid，别的一概不碰。
-// 用法：node scripts/cleanup-browsers.mjs [--dry]
+// 用法：node scripts/cleanup-browsers.mjs [--dry] [--clear-brake]
+//
+//   --clear-brake  把续期冷却记录删掉。
+//                  什么时候用：换了节点、换了账号、或者确定上游已经不拦了，却还在等冷却。
+//                  只删「冷却」这一个缓存文件，不动设备身份与登录态。
 import fs from "node:fs"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 
 const dry = process.argv.includes("--dry")
+const clearBrake = process.argv.includes("--clear-brake")
 const home = process.env.USERPROFILE || process.env.HOME || ""
 const dirs = [
   path.join(home, ".config", "magpie", "dia"),
@@ -47,3 +52,23 @@ for (const dir of dirs) {
   }
 }
 console.log("done")
+
+if (clearBrake) {
+  let removed = 0
+  for (const dir of new Set(dirs)) {
+    const file = path.join(dir, "refresh-brake.json")
+    if (!fs.existsSync(file)) continue
+    if (dry) {
+      console.log(`would remove ${file}`)
+      continue
+    }
+    try {
+      fs.rmSync(file, { force: true })
+      removed += 1
+      console.log(`removed ${file}`)
+    } catch {
+      console.log(`failed ${file}`)
+    }
+  }
+  console.log(removed || dry ? "brake cleared" : "no brake record")
+}

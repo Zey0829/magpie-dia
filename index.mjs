@@ -9,7 +9,7 @@
  *   2. 身份   Atlassian 邮箱 SSO + Ed25519 设备身份
  *   3. 传输   最后一跳由真 Chromium 发出：裸 HTTP 客户端会被 Cloudflare 403 / 上游 470 counterabuse
  */
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -48,6 +48,34 @@ import { fetchUsage } from "./src/usage.mjs"
 const STATE_DIR = process.env.DIA_STATE_DIR || path.join(os.homedir(), ".config", "magpie", "dia")
 const KEY_TTL_MS = 20 * 60 * 1000
 
+/**
+ * 续期冷却要落盘。
+ * magpie 的插件宿主很短命 —— 每次调用常常是新进程，进程内的闸门跨不过去，
+ * 于是同一个号每八十秒被重试一次，每次还顺手拉起一台 520MB 的浏览器（2026-12-09 实测）。
+ * 落盘之后，下一个宿主起来时第一件事就是读它，冷却期内一个字节都不发。
+ */
+const REFRESH_BRAKE_FILE = () => path.join(STATE_DIR, "refresh-brake.json")
+
+function loadRefreshBrake() {
+  const brake = createRejectionBrake()
+  try {
+    const raw = JSON.parse(readFileSync(REFRESH_BRAKE_FILE(), "utf8"))
+    brake.restore(raw)
+  } catch {
+    // 第一次跑没有这个文件；坏了也当没有，不为一个缓存文件挡住续期
+  }
+  return brake
+}
+
+function saveRefreshBrake(brake) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true })
+    writeFileSync(REFRESH_BRAKE_FILE(), JSON.stringify(brake.state), { mode: 0o600 })
+  } catch {
+    // 只读盘也能跑：那就退化成进程内冷却
+  }
+}
+
 /** 卡片右上角官网链接的唯一来源：package.json 的 magpie.providers.dia.website。
  *  读不到就当没有 —— 一个链接不该把整个插件拖垮。 */
 const PROVIDER_WEBSITE = (() => {
@@ -73,8 +101,8 @@ const runtime = {
   // 风控闸：被 470/403 拒过就安静一段时间，冷却期内一个字节都不发
   brake: createRejectionBrake(),
   // 续期单独一道闸：续期走真浏览器通道，被拒一次就会连带拉起一台 520MB 的浏览器。
-  // 冷却期内直接失败返回，既不发请求，也不去拉浏览器。
-  refreshBrake: createRejectionBrake(),
+  // 冷却期内直接失败返回，既不发请求，也不去拉浏览器。状态落盘，跨宿主生效。
+  refreshBrake: loadRefreshBrake(),
 }
 
 function device() {
@@ -774,6 +802,7 @@ export const DiaPlugin = async (input = {}) => {
         try {
           const creds = await accounts().refresh(auth.refresh, { email: auth.accountId || "" })
           runtime.refreshBrake.reset()
+          saveRefreshBrake(runtime.refreshBrake)
           return {
             access: creds.access,
             refresh: creds.refresh || auth.refresh,
@@ -786,6 +815,7 @@ export const DiaPlugin = async (input = {}) => {
           }
           if (err?.code === CODES.BLOCKED || err?.code === CODES.COUNTERABUSE || err?.code === CODES.BANNED) {
             runtime.refreshBrake.trip(String(err.code).replace(/^dia_/, ""))
+            saveRefreshBrake(runtime.refreshBrake)
           }
           throw err
         }
@@ -851,6 +881,12 @@ export const _testing = {
   resetRuntime() {
     runtime.brake.reset()
     runtime.refreshBrake.reset()
+    // 冷却已经落盘，用例之间要把它也清掉，否则下一个用例一上来就是「被拒过」
+    try {
+      rmSync(REFRESH_BRAKE_FILE(), { force: true })
+    } catch {
+      // ignore
+    }
     runtime.keys.clear()
     // 浏览器单例也要收掉，否则用例之间会互相继承端口与计时器
     try {

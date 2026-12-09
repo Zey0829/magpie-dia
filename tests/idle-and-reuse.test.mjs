@@ -7,6 +7,7 @@ import test from "node:test"
 
 import { createIdleCloser } from "../src/idle.mjs"
 import { ChromiumTransport } from "../src/chromium.mjs"
+import { createRejectionBrake } from "../src/brake.mjs"
 
 function fakeClock() {
   let seq = 0
@@ -136,4 +137,21 @@ test("close 只抹自己那台的端点记录，别人起的不动", async () =>
   const transport = new ChromiumTransport({ stateDir, executablePath: path.join(stateDir, "nope.exe") })
   transport.close()
   assert.ok(fs.existsSync(file), "记录不是我们写的，不该删")
+})
+
+test("冷却能从盘上搬回来：宿主的插件进程很短命，进程内的闸跨不过去", () => {
+  let now = 1_000_000
+  const brake = createRejectionBrake({ now: () => now })
+  const restored = brake.restore({ until: now + 60_000, reason: "blocked", hits: 1 })
+  assert.equal(restored, true)
+  assert.equal(brake.state.reason, "blocked")
+  assert.ok(brake.check()?.wait > 0, "冷却期内应当拒绝")
+  now += 61_000
+  assert.equal(brake.check(), null, "时间过了就该自己解开")
+})
+
+test("冷却记录指向过去时不生效，不为一个过期文件挡住续期", () => {
+  const brake = createRejectionBrake({ now: () => 2_000_000 })
+  assert.equal(brake.restore({ until: 1_000_000, reason: "banned" }), false)
+  assert.equal(brake.check(), null)
 })

@@ -67,6 +67,19 @@ export function createRejectionBrake({ now = () => Date.now(), cooldowns = REJEC
       until = 0
       reason = ""
     },
+    /**
+     * 把上一次进程记下的冷却搬回来。
+     * 宿主的插件宿主是短命的：每次调用常常是一个新进程，进程内冷却跨不过去 ——
+     * 于是同一个号每八十秒被重试一次，每次还顺手拉起一台浏览器。
+     */
+    restore(state) {
+      const u = Number(state?.until)
+      if (!Number.isFinite(u) || u <= now()) return false
+      until = u
+      reason = String(state?.reason || "blocked")
+      hits = Number(state?.hits) || 1
+      return true
+    },
     get state() {
       return { until, reason, hits }
     },

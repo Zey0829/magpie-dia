@@ -1,5 +1,30 @@
 # 更新记录
 
+## 未发布 — 2026-12-09（浏览器不再白占内存）
+
+起因：本机实测发现 magpie 每次重启后都会多出一台 headless Edge —— 11 个进程、约 520MB，
+而且聊完也不关，一直挂到下次重启。查下来是两条路各自踩了一脚。
+
+- **额度只搭车，不开车**：`usage()` 原来走 `fallbackTransport()`，而它排第一的通道是 Chromium，
+  于是「读一个百分比」就起一整台浏览器。现在额度只复用已经开着的浏览器
+  （`{ launch: false }`），没有就明说读不到，既不开浏览器，也不退回裸 Node ——
+  这个辅助端点用 Node 撞上去吃过 470，不值得为一行数字冒险。
+- **聊完自己收工**：新增 `src/idle.mjs`（`createIdleCloser`），按「请求在飞」计数，
+  归零后等 `DIA_BROWSER_IDLE_MS`（默认 10 分钟）再关；期间来新请求就作废。
+  计时器 `unref`，不拖住宿主退出。
+- **收工要连子进程一起收**：Windows 上 `TerminateProcess` 不带走子进程，
+  渲染进程会变孤儿继续占内存 —— `close()` 改成 `taskkill /T /F`，并且只删自己写的那条
+  `cdp-endpoint.json`（复用来的浏览器不杀、记录不删）。
+- **顺手修掉一个静默 bug**：`ReadableStream` 的 `start/cancel` 里 `this` 是底层源对象而不是 transport，
+  原来写的 `this.timeoutMs` 取到 `undefined`，超时判断等于永远不触发。改用捕获的 `transport`。
+- 新增 `tests/idle-and-reuse.test.mjs`（7 个用例）：计时器行为、无端点时拒绝启动、
+  有端点时只复用不新起、`close` 不删别人的记录。全套 **133 个用例**在 Node 与 Bun 下都过。
+- 顺手堵一个测试污染：`client.test.mjs` / `e2e.test.mjs` 会构造私密事件，原来把取样写进
+  用户真实的 `~/.config/magpie/dia/private-events.jsonl`；现在两个文件都把 `DIA_STATE_DIR`
+  指到临时目录。
+- **注意**：`refresh`（登录续期）仍走真浏览器 —— 裸 Node 在那个端点上会吃 470。
+  所以重启 magpie 后仍可能看到浏览器出现一次，但空闲 10 分钟会自己关。这是有意的取舍。
+
 ## 未发布 — 2026-12-09（开源协作文件 + 全仓脱敏）
 
 把仓库整理成「可以公开、别人能提 issue」的形态。没有推 GitHub，只做本地准备。

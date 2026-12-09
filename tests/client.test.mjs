@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import test from "node:test"
 
 import {
@@ -10,6 +13,10 @@ import {
   systemWithBridge,
 } from "../src/client.mjs"
 import { aeadSeal, buildResponseEventAad, openEvent } from "../src/watchtower.mjs"
+
+// 私密事件取样会把事件名写进状态目录；用例不许碰用户真实的那一份。
+// private-capture 在调用时才读这个变量，所以在 import 之后设也来得及。
+process.env.DIA_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dia-test-state-"))
 
 const KEY = Buffer.alloc(32, 7)
 const CTX = Buffer.from("0123456789abcdef", "utf8")

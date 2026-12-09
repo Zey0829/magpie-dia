@@ -126,3 +126,23 @@ test("percent 单位显示成人话（试用期就是百分比）", () => {
   assert.equal(usage.windows[0].display, "已用 1%")
   assert.equal(usage.windows[0].used, 1)
 })
+
+test("没有浏览器可复用：立刻往上报，不在五个候选端点上白试", async () => {
+  let calls = 0
+  const transport = {
+    async fetch() {
+      calls += 1
+      const err = new Error("本次调用只允许复用浏览器，而当时没有可复用的。")
+      err.reason = "no-launch"
+      throw err
+    },
+  }
+  await assert.rejects(
+    () => fetchUsage({ transport, token: "t", device: { signedHeader: () => "d" } }),
+    (err) => {
+      assert.equal(err.reason, "no-launch")
+      return true
+    },
+  )
+  assert.equal(calls, 1, "一次都不该多试")
+})

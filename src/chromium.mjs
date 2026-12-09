@@ -16,6 +16,7 @@ import net from "node:net"
 import path from "node:path"
 import { DiaError, CODES } from "./errors.mjs"
 import { chromeUserAgent } from "./auth.mjs"
+import { createIdleCloser } from "./idle.mjs"
 
 const CHROME_UA = chromeUserAgent()
 
@@ -237,7 +238,7 @@ const PAGE_POLL = (requestId) => `(() => {
 })()`
 
 export class ChromiumTransport {
-  constructor({ stateDir, timeoutMs = 180_000, executablePath = "" } = {}) {
+  constructor({ stateDir, timeoutMs = 180_000, executablePath = "", idleMs = 0 } = {}) {
     this.stateDir = stateDir
     this.timeoutMs = timeoutMs
     this.binary = executablePath || findChromiumBinary()
@@ -246,10 +247,35 @@ export class ChromiumTransport {
     this.wsUrl = ""
     this.tabs = new Map() // origin → CdpSocket
     this.origin = ""
+    // 空闲收工：没有请求在跑就先等着，等满 idleMs 再关掉，别让它整晚占着内存
+    this.idle = createIdleCloser({ idleMs, onIdle: () => this.close() })
   }
 
   get available() {
     return Boolean(this.binary)
+  }
+
+  /** 「没有浏览器可复用」——不是故障，也不是风控信号，调用方据此换通道。 */
+  #noLaunchError() {
+    return new DiaError("本次调用只允许复用浏览器，而当时没有可复用的。", {
+      code: CODES.CHROMIUM,
+      reason: "no-launch",
+    })
+  }
+
+  /**
+   * 挂到已经在跑的浏览器上（上一轮留下的 CDP 端点）。
+   * 这是「复用」与「新起」的分界线：只挂不启，挂不上就返回 false。
+   * 挂上时 proc 保持 null —— 不是我们起的，就不归我们杀。
+   */
+  async #attachExisting() {
+    const previous = this.#readEndpoint()
+    if (!previous) return false
+    if (!(await this.#probeEndpoint(previous))) return false
+    this.port = previous.port
+    this.wsUrl = previous.wsUrl
+    this.proc = null
+    return true
   }
 
   async #launch() {
@@ -258,12 +284,7 @@ export class ChromiumTransport {
     }
     // 先看上一轮留下的 CDP 端点还活着没有 —— 复用能省一次冷启动，
     // 也避开「上一个进程还占着 profile」这个最常见的启动失败。
-    const previous = this.#readEndpoint()
-    if (previous && (await this.#probeEndpoint(previous))) {
-      this.port = previous.port
-      this.wsUrl = previous.wsUrl
-      return
-    }
+    if (await this.#attachExisting()) return
 
     // profile 被占（另一个 magpie 宿主、或上一轮没退干净）时，用一次性 profile 重来一次
     const profiles = [this.stateDir ? path.join(this.stateDir, "chromium-profile") : null, null]
@@ -456,17 +477,21 @@ export class ChromiumTransport {
     }
   }
 
-  async #ensureTab(origin) {
+  async #ensureTab(origin, { launch = true } = {}) {
     const existing = this.tabs.get(origin)
     if (existing && existing.ws && existing.ws.readyState === 1) return existing
     this.tabs.delete(origin)
 
     if (!this.port) {
-      // 并发进来两个请求时，只允许一个去起浏览器，另一个等它
-      this.launching ??= this.#launch().finally(() => {
-        this.launching = null
-      })
-      await this.launching
+      if (launch) {
+        // 并发进来两个请求时，只允许一个去起浏览器，另一个等它
+        this.launching ??= this.#launch().finally(() => {
+          this.launching = null
+        })
+        await this.launching
+      } else if (!(await this.#attachExisting())) {
+        throw this.#noLaunchError()
+      }
     }
     // 进程死了：整套重来（端口与端点文件都失效了）
     if (this.proc && this.proc.exitCode !== null) {
@@ -474,7 +499,11 @@ export class ChromiumTransport {
       this.proc = null
       this.port = 0
       this.wsUrl = ""
-      await this.#launch()
+      if (launch) {
+        await this.#launch()
+      } else if (!(await this.#attachExisting())) {
+        throw this.#noLaunchError()
+      }
     }
 
     const { tab } = await this.#openTab(origin)
@@ -482,8 +511,12 @@ export class ChromiumTransport {
     return tab
   }
 
-  /** fetch 的替身：签名与全局 fetch 一致，返回真正的 Response。 */
-  async fetch(input, init = {}) {
+  /**
+   * fetch 的替身：签名与全局 fetch 一致，返回真正的 Response。
+   * options.launch=false 表示「只复用、不新起」：没有活着的浏览器就抛 no-launch，
+   * 由调用方换通道 —— 读一个百分比不值得开一台 520MB 的浏览器。
+   */
+  async fetch(input, init = {}, { launch = true } = {}) {
     const url = typeof input === "string" ? input : String(input?.url || input)
     const origin = new URL(url).origin
     const method = (init.method || "GET").toUpperCase()
@@ -515,7 +548,7 @@ export class ChromiumTransport {
 
     // 同一条 tab 串行，避免 CDP 会话互相踩
     const run = async () => {
-      const tab = await this.#ensureTab(origin)
+      const tab = await this.#ensureTab(origin, { launch })
       const requestId = crypto.randomUUID()
       await tab.send("Runtime.evaluate", {
         expression: PAGE_SCRIPT(requestId, url, method, headers, bodyBuf.toString("base64")),
@@ -573,58 +606,66 @@ export class ChromiumTransport {
       respHeaders.delete("content-length")
 
       // ② 再把剩下的 chunk 一段段搬回来
+      // ReadableStream 的 start/cancel 里的 this 是底层源对象，不是本 transport ——
+      // 以前这里写 this.timeoutMs，取到的是 undefined，超时判断等于永远不触发。
+      const transport = this
       let stopped = false
       const stream = new ReadableStream({
         async start(controller) {
-          const deadline = Date.now() + this.timeoutMs
-          // 头探测阶段可能已经带回了正文，先吐出去
-          if (head.chunk) {
-            try {
-              controller.enqueue(new TextEncoder().encode(head.chunk))
-            } catch {
-              return
-            }
-          }
-          if (head.state === "done") {
-            controller.close()
-            return
-          }
-          while (!stopped) {
-            let poll
-            try {
-              const res = await tab.send("Runtime.evaluate", {
-                expression: PAGE_POLL(requestId),
-                returnByValue: true,
-              })
-              poll = JSON.parse(res?.result?.value || "{}")
-            } catch (err) {
-              controller.error(new DiaError(`Chromium 通道中断：${err.message}`, { code: CODES.CHROMIUM }))
-              return
-            }
-            if (poll.missing) {
-              await sleep(80)
-              continue
-            }
-            if (poll.chunk) {
+          const deadline = Date.now() + transport.timeoutMs
+          try {
+            // 头探测阶段可能已经带回了正文，先吐出去
+            if (head.chunk) {
               try {
-                controller.enqueue(new TextEncoder().encode(poll.chunk))
+                controller.enqueue(new TextEncoder().encode(head.chunk))
               } catch {
                 return
               }
             }
-            if (poll.state === "error") {
-              controller.error(new DiaError(`浏览器里请求失败：${poll.error}`, { code: CODES.CHROMIUM }))
-              return
-            }
-            if (poll.state === "done") {
+            if (head.state === "done") {
               controller.close()
               return
             }
-            if (Date.now() > deadline) {
-              controller.error(new DiaError("浏览器通道超时。", { code: CODES.TIMEOUT }))
-              return
+            while (!stopped) {
+              let poll
+              try {
+                const res = await tab.send("Runtime.evaluate", {
+                  expression: PAGE_POLL(requestId),
+                  returnByValue: true,
+                })
+                poll = JSON.parse(res?.result?.value || "{}")
+              } catch (err) {
+                controller.error(new DiaError(`Chromium 通道中断：${err.message}`, { code: CODES.CHROMIUM }))
+                return
+              }
+              if (poll.missing) {
+                await sleep(80)
+                continue
+              }
+              if (poll.chunk) {
+                try {
+                  controller.enqueue(new TextEncoder().encode(poll.chunk))
+                } catch {
+                  return
+                }
+              }
+              if (poll.state === "error") {
+                controller.error(new DiaError(`浏览器里请求失败：${poll.error}`, { code: CODES.CHROMIUM }))
+                return
+              }
+              if (poll.state === "done") {
+                controller.close()
+                return
+              }
+              if (Date.now() > deadline) {
+                controller.error(new DiaError("浏览器通道超时。", { code: CODES.TIMEOUT }))
+                return
+              }
+              await sleep(80)
             }
-            await sleep(80)
+          } finally {
+            // 这一段搬完才开始算空闲；提前退出也算
+            transport.idle.leave()
           }
         },
         cancel() {
@@ -633,6 +674,7 @@ export class ChromiumTransport {
           tab
             .send("Runtime.evaluate", { expression: `window.__diaAbort && window.__diaAbort(${JSON.stringify(requestId)})`, returnByValue: true })
             .catch(() => {})
+          transport.idle.leave()
         },
       })
 
@@ -641,23 +683,57 @@ export class ChromiumTransport {
 
     // 不再全局串行：每个请求有自己的 requestId，CDP 的 Runtime.evaluate 本身支持并发。
     // 之前串行会让第二个请求干等第一个跑完（长回答时直接超时）。
-    return run()
+    // 空闲计时按「请求在飞」算：进来加一，流结束（或这里抛错）减一。
+    this.idle.enter()
+    try {
+      return await run()
+    } catch (err) {
+      this.idle.leave()
+      throw err
+    }
   }
 
+  /** 收工：关掉**自己起的**浏览器（连子进程一起）并抹掉端点记录。复用来的不杀。 */
   close() {
-    try {
-      this.tab?.close()
-    } catch {
-      // ignore
+    this.idle.dispose()
+    for (const tab of this.tabs.values()) {
+      try {
+        tab?.close?.()
+      } catch {
+        // ignore
+      }
     }
     this.tabs = new Map() // origin → CdpSocket
     this.origin = ""
-    try {
-      this.proc?.kill()
-    } catch {
-      // ignore
-    }
+
+    const child = this.proc
+    const pid = child?.pid || 0
     this.proc = null
     this.port = 0
+    this.wsUrl = ""
+    if (pid) {
+      try {
+        if (process.platform === "win32") {
+          // TerminateProcess 不带走子进程，渲染进程会变孤儿继续占内存 —— 按树杀
+          spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {})
+        } else {
+          child.kill("SIGKILL")
+        }
+      } catch {
+        // 已经退了
+      }
+    }
+    // 端点文件指的是这一台才删；别人起的浏览器把记录留着
+    const file = this.#endpointFile()
+    if (file && pid) {
+      const record = this.#readEndpoint()
+      if (record && Number(record.pid) === pid) {
+        try {
+          fs.rmSync(file, { force: true })
+        } catch {
+          // 删不掉就算了，下一轮探测会发现它死了
+        }
+      }
+    }
   }
 }

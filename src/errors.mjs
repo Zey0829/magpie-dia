@@ -18,13 +18,19 @@ export const CODES = {
 }
 
 export class DiaError extends Error {
-  constructor(message, { code = CODES.UPSTREAM, status = 0, body = null, signIn = "" } = {}) {
+  /**
+   * reason 是给内部判断用的细分原因，不面向用户：
+   * 例如 `no-launch` 表示「本次调用只允许复用浏览器，而当时没有可复用的」——
+   * 这既不是通道故障，也不是风控信号，上层据此换通道而不记失败。
+   */
+  constructor(message, { code = CODES.UPSTREAM, status = 0, body = null, signIn = "", reason = "" } = {}) {
     super(message)
     this.name = "DiaError"
     this.code = code
     this.status = status
     this.body = body
     this.signIn = signIn
+    this.reason = reason
   }
 }
 

@@ -3,6 +3,9 @@
 // 这条用例不代表「真上游能通」，但能证明协议实现自洽、请求形状对、解密与转发没错位。
 import assert from "node:assert/strict"
 import crypto from "node:crypto"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import test from "node:test"
 
 import { DiaPlugin, _testing } from "../index.mjs"
@@ -12,6 +15,9 @@ import {
   buildResponseEventAad,
   parseContextHeader,
 } from "../src/watchtower.mjs"
+
+// 私密事件取样会把事件名写进状态目录；用例不许碰用户真实的那一份。
+process.env.DIA_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dia-test-state-"))
 
 const PATH = "/claude/messages"
 

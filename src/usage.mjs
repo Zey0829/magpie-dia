@@ -216,6 +216,9 @@ export async function fetchUsage({ transport, token, device, signal }) {
       seen.push(`${SUBSCRIPTION_USAGE_PATH} ${res.status}`)
     }
   } catch (err) {
+    // 「没有浏览器可复用」是整条通道的条件，不是这一个端点的问题 ——
+    // 换端点、换路径都一样，直接往上抛，别在这里白试五六次。
+    if (err?.reason === "no-launch") throw err
     seen.push(`${SUBSCRIPTION_USAGE_PATH} ${String(err?.message || err).slice(0, 40)}`)
   }
   const first = buildUsageResponse(payloads)
@@ -240,6 +243,7 @@ export async function fetchUsage({ transport, token, device, signal }) {
         seen.push(`${pathName} 非 JSON`)
       }
     } catch (err) {
+      if (err?.reason === "no-launch") throw err
       seen.push(`${pathName} ${String(err?.message || err).slice(0, 40)}`)
     }
     // 已经拿到能算出数的，就不用再问了

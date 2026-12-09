@@ -43,6 +43,9 @@ Dia 的聊天不是「发一个 HTTP 请求」那么简单，直连要同时过�
 
 - 本机要有 **Edge / Chrome / Chromium** 之一（Windows 一般自带 Edge）。没有的话「真浏览器通道」起不来，而纯 Node 通道大概率被 470 拦下。
 - **浏览器会被显式指到本机代理**（默认 `127.0.0.1:7897`，先探测再指；也可用 `HTTPS_PROXY` 覆盖，或设 `DIA_NO_BROWSER_PROXY=1` 强制直连）。原因是 Edge 有自己的 PAC，会绕过系统代理 —— 表现就是「curl 通、浏览器 403」。
+- **那台后台浏览器有两条收敛规则**：① 读额度只搭已经开着的浏览器，绝不为此新起一台，也不走裸 Node；
+  ② 聊完之后空闲 `DIA_BROWSER_IDLE_MS`（默认 10 分钟）就自己收工，连子进程一起关。
+  以前它一次聊天后就一直挂到下次重启（实测 11 个进程、约 520MB）。
 - 客户端自己要有 Dia 账号。新账号有一段试用（`trialLimit.tier` 形如 `trial-2026-07-b`）；
   试用结束后的订阅条件以 Dia 自己的定价页为准 —— **这一条本仓库没有验证过**。
 - 同一账号别在两台机器同时登：token 会互相挤掉。
@@ -187,6 +190,7 @@ node scripts/cleanup-browsers.mjs --dry
 |---|---|
 | `DIA_STATE_DIR` | 状态目录（设备种子、CDP 端点），默认 `~/.config/magpie/dia` |
 | `DIA_BROWSER_TIMEOUT_MS` | 浏览器通道单次请求超时，默认 300000 |
+| `DIA_BROWSER_IDLE_MS` | 聊完之后浏览器多久自己收工，默认 600000（10 分钟）；设 `0` 表示一直留着 |
 | `DIA_CHROMIUM_BIN` | 指定用哪个浏览器（默认按 Chrome → Edge 顺序找） |
 | `HTTPS_PROXY` / `HTTP_PROXY` | 浏览器最后一跳走哪个代理（默认探测本机 7897） |
 | `DIA_NO_BROWSER_PROXY` | 设了就不给浏览器加代理参数 |

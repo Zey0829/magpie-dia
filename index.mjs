@@ -81,9 +81,12 @@ function device() {
 
 function chromium() {
   const timeout = Number(process.env.DIA_BROWSER_TIMEOUT_MS)
+  // 聊完之后让浏览器自己收工：以前它一直挂到下次重启，11 个进程、约 520MB。
+  const idle = Number(process.env.DIA_BROWSER_IDLE_MS)
   runtime.chromium ??= new ChromiumTransport({
     stateDir: STATE_DIR,
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 300_000,
+    idleMs: Number.isFinite(idle) && idle >= 0 ? idle : 10 * 60 * 1000,
   })
   return runtime.chromium
 }
@@ -94,15 +97,26 @@ function fingerprint(token) {
   return `${h >>> 0}`
 }
 
-/** 主通道 + 备通道。被拦一次才换另一条，且每次重新封包，不重放旧请求。 */
-function hops(input) {
+/**
+ * 主通道 + 备通道。被拦一次才换另一条，且每次重新封包，不重放旧请求。
+ *
+ * `launch: false` = 浏览器只复用、不新起（读额度这类装饰性请求用它）；
+ * `allowNode: false` = 连裸 Node 都不许走（那些端点用 Node 撞上去会吃 470）。
+ */
+function hops(input, { launch = true, allowNode = true } = {}) {
   // 测试缝：宿主不会传 transport，只有用例会。生产路径永远走下面两条真实通道。
   if (input?.transport?.fetch) return [{ name: "injected", send: (u, i) => input.transport.fetch(u, i) }]
   // 顺序不是偏好，是唯一可行的顺序：裸 HTTP 客户端会被 470 拦下，
   // 所以真浏览器永远排第一；本机没有浏览器时只剩 Node 这条，那就只能试它。
   const list = []
-  if (chromium().available) list.push({ name: "chromium", send: (u, i) => chromium().fetch(u, i) })
-  list.push({ name: "node", send: (u, i) => fetch(u, i) })
+  const browser = chromium()
+  if (launch && browser.available) {
+    list.push({ name: "chromium", send: (u, i) => browser.fetch(u, i, { launch: true }) })
+  } else if (!launch) {
+    // 只复用：本机就算没装浏览器也值得试一次 —— 上一轮留下的端点可能还活着
+    list.push({ name: "chromium-reuse", send: (u, i) => browser.fetch(u, i, { launch: false }) })
+  }
+  if (allowNode) list.push({ name: "node", send: (u, i) => fetch(u, i) })
   return list
 }
 
@@ -131,9 +145,9 @@ function noteHopSuccess(name) {
   hopHealth.delete(name)
 }
 
-async function sendWithFallback(input, url, makeRequest) {
+async function sendWithFallback(input, url, makeRequest, hopOptions = {}) {
   let lastErr = null
-  const all = hops(input)
+  const all = hops(input, hopOptions)
   const ordered = all.filter((hop) => hopUsable(hop.name))
   // 全被熔断时 fail-open：拿最靠前的那条再试一次，别让过时的熔断把 provider 弄死
   const candidates = ordered.length > 0 ? ordered : all.slice(0, 1)
@@ -149,6 +163,11 @@ async function sendWithFallback(input, url, makeRequest) {
     try {
       res = await hop.send(url, request)
     } catch (err) {
+      // 「没有浏览器可复用」既不是通道故障，也不是风控信号：换下一条，不记失败
+      if (err?.reason === "no-launch") {
+        lastErr = err
+        continue
+      }
       lastErr = new DiaError(`通道 ${hop.name} 发出失败：${err.message}`, { code: CODES.NETWORK })
       continue
     }
@@ -348,8 +367,8 @@ function bridgedMessageFrom(events, model) {
 export const DiaPlugin = async (input = {}) => {
   // 账号域与聊天域在同一个 Cloudflare 后面，所以登录/续期也走同一条兜底链路。
   // body 都是字符串，可以安全地重发一次。
-  const fallbackTransport = () => ({
-    fetch: (url, init) => sendWithFallback(input, url, async () => ({ ...(init || {}), body: init?.body })),
+  const fallbackTransport = (hopOptions = {}) => ({
+    fetch: (url, init) => sendWithFallback(input, url, async () => ({ ...(init || {}), body: init?.body }), hopOptions),
   })
   const accounts = () => createAccountClient({ transport: fallbackTransport(), device: device() })
 
@@ -776,8 +795,18 @@ export const DiaPlugin = async (input = {}) => {
         const auth = await getAuth()
         if (!auth?.access) return { error: "未登录", windows: [] }
         try {
-          return await fetchUsage({ transport: fallbackTransport(), token: auth.access, device: device() })
+          // 额度是装饰：只搭已经开着的浏览器，绝不为此新起一台（实测 11 个进程、约 520MB），
+          // 也不走裸 Node —— 这个辅助端点用 Node 撞上去吃过 470，不值得为一行百分比冒险。
+          return await fetchUsage({
+            transport: fallbackTransport({ launch: false, allowNode: false }),
+            token: auth.access,
+            device: device(),
+          })
         } catch (err) {
+          if (err?.reason === "no-launch") {
+            // 不能编 0%：那等于告诉路由「这个号满额」
+            return { error: "没有正在运行的浏览器通道；聊过一次之后额度会自己读到。", windows: [] }
+          }
           // 注意：额度端点上的 470 不拿来触发 24 小时封禁闸。
           // 同一个 470 在辅助端点上可能只是传输层判定，用它把一个号停一天代价太大；
           // 真的封了，聊天路径会自己撞上 470 并触发闸门。
@@ -809,6 +838,13 @@ export const _testing = {
   resetRuntime() {
     runtime.brake.reset()
     runtime.keys.clear()
+    // 浏览器单例也要收掉，否则用例之间会互相继承端口与计时器
+    try {
+      runtime.chromium?.close()
+    } catch {
+      // ignore
+    }
+    runtime.chromium = null
   },
   brakeState() {
     return runtime.brake.state

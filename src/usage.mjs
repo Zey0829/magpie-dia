@@ -191,7 +191,14 @@ export function buildUsageResponse(payloads) {
  */
 function mustStop(err) {
   if (err?.reason === "no-launch") return true
-  return err?.code === CODES.BLOCKED || err?.code === CODES.COUNTERABUSE || err?.code === CODES.BANNED
+  return (
+    err?.code === CODES.BLOCKED ||
+    err?.code === CODES.COUNTERABUSE ||
+    err?.code === CODES.BANNED ||
+    // 401：token 过期或失效，换路径也一样，先让续期去处理
+    err?.code === CODES.UNAUTHORIZED ||
+    err?.code === CODES.RATE_LIMITED
+  )
 }
 
 export async function fetchUsage({ transport, token, device, signal }) {

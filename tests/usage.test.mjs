@@ -165,3 +165,21 @@ test("撞上 403 就收手：上游已经回答过，换路径重发只是再撞
   )
   assert.equal(calls, 1, "一次就够，不该再试五个兜底路径")
 })
+
+test("撞上 401 也收手：token 失效换路径救不回来，交给续期", async () => {
+  let calls = 0
+  const transport = {
+    async fetch() {
+      calls += 1
+      throw new DiaError("账号域 HTTP 401", { code: CODES.UNAUTHORIZED, status: 401 })
+    },
+  }
+  await assert.rejects(
+    () => fetchUsage({ transport, token: "t", device: { signedHeader: () => "d" } }),
+    (err) => {
+      assert.equal(err.code, CODES.UNAUTHORIZED)
+      return true
+    },
+  )
+  assert.equal(calls, 1)
+})

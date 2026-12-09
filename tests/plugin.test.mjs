@@ -130,3 +130,28 @@ test("chat.headers 只对自己的 provider 生效，并把 session 写进头", 
   await hooks["chat.headers"]({ model: { providerID: "dia" } }, noSession)
   assert.deepEqual(noSession.headers, {})
 })
+
+test("续期撞上 403 就进冷却：冷却期内不再发请求，也不会再去拉浏览器", async () => {
+  const { _testing } = await import("../index.mjs")
+  _testing.resetRuntime()
+  let calls = 0
+  const transport = {
+    async fetch() {
+      calls += 1
+      return new Response("cloudflare attention required", { status: 403 })
+    },
+  }
+  const plugin = await DiaPlugin({ transport })
+  const auth = { access: "a", refresh: "r", accountId: "who@example.invalid" }
+  await assert.rejects(() => plugin.auth.refresh(auth), (err) => {
+    assert.equal(err.code, "dia_blocked")
+    return true
+  })
+  assert.equal(calls, 1)
+  await assert.rejects(() => plugin.auth.refresh(auth), (err) => {
+    assert.match(err.message, /403|出口/)
+    return true
+  })
+  assert.equal(calls, 1, "冷却期内一个字节都不该发出去")
+  _testing.resetRuntime()
+})

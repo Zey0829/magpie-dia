@@ -72,6 +72,9 @@ const runtime = {
   keys: new Map(), // token 指纹 → { sessionKey, kms, at }
   // 风控闸：被 470/403 拒过就安静一段时间，冷却期内一个字节都不发
   brake: createRejectionBrake(),
+  // 续期单独一道闸：续期走真浏览器通道，被拒一次就会连带拉起一台 520MB 的浏览器。
+  // 冷却期内直接失败返回，既不发请求，也不去拉浏览器。
+  refreshBrake: createRejectionBrake(),
 }
 
 function device() {
@@ -762,8 +765,15 @@ export const DiaPlugin = async (input = {}) => {
       /** ③ 续期。被风控拦住 ≠ 登录失效：只有 400/401 才标 expired。 */
       async refresh(auth) {
         if (!auth?.refresh) return undefined
+        // 刚被拒过就先别试：续期排在真浏览器通道上，每重试一次就重新拉起一台浏览器去撞同一堵墙。
+        // 实测 18:52 那几分钟就是这样：四个宿主轮流续期，各自起一台。
+        const braked = runtime.refreshBrake.check()
+        if (braked) {
+          throw Object.assign(new Error(braked.message), { code: `dia_${braked.code}` })
+        }
         try {
           const creds = await accounts().refresh(auth.refresh, { email: auth.accountId || "" })
+          runtime.refreshBrake.reset()
           return {
             access: creds.access,
             refresh: creds.refresh || auth.refresh,
@@ -773,6 +783,9 @@ export const DiaPlugin = async (input = {}) => {
         } catch (err) {
           if (err?.status === 400 || err?.status === 401) {
             throw Object.assign(new Error("Dia 登录已失效，请重新登录"), { signIn: "expired" })
+          }
+          if (err?.code === CODES.BLOCKED || err?.code === CODES.COUNTERABUSE || err?.code === CODES.BANNED) {
+            runtime.refreshBrake.trip(String(err.code).replace(/^dia_/, ""))
           }
           throw err
         }
@@ -837,6 +850,7 @@ export const DiaPlugin = async (input = {}) => {
 export const _testing = {
   resetRuntime() {
     runtime.brake.reset()
+    runtime.refreshBrake.reset()
     runtime.keys.clear()
     // 浏览器单例也要收掉，否则用例之间会互相继承端口与计时器
     try {

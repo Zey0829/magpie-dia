@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { buildUsageResponse, fetchUsage, pickTasks, pickTrialLimit } from "../src/usage.mjs"
+import { CODES, DiaError } from "../src/errors.mjs"
 
 test("有上限有已用：报占比窗口，used 按百分比算", () => {
   const usage = buildUsageResponse([{ subscription: { tasks: { used: 30, limit: 120 } } }])
@@ -145,4 +146,22 @@ test("没有浏览器可复用：立刻往上报，不在五个候选端点上�
     },
   )
   assert.equal(calls, 1, "一次都不该多试")
+})
+
+test("撞上 403 就收手：上游已经回答过，换路径重发只是再撞一次", async () => {
+  let calls = 0
+  const transport = {
+    async fetch() {
+      calls += 1
+      throw new DiaError("被 Cloudflare 挡在门外（403）", { code: CODES.BLOCKED, status: 403 })
+    },
+  }
+  await assert.rejects(
+    () => fetchUsage({ transport, token: "t", device: { signedHeader: () => "d" } }),
+    (err) => {
+      assert.equal(err.code, CODES.BLOCKED)
+      return true
+    },
+  )
+  assert.equal(calls, 1, "一次就够，不该再试五个兜底路径")
 })

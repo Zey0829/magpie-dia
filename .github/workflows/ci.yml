@@ -1,0 +1,31 @@
+name: ci
+
+# 只跑离线检查：静态自检 + 全部用例。
+# 不设置任何 secret，不发布，不联网打上游 —— 上游有反滥用，CI 里发真请求等于把号往封号上撞。
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24"]
+    name: node ${{ matrix.node }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 静态检查（不联网、不碰凭据）
+        run: node scripts/check.mjs
+
+      - name: 全部用例
+        run: node --test "tests/**/*.test.mjs"

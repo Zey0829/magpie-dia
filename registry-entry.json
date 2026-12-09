@@ -1,0 +1,11 @@
+{
+  "package": "magpie-dia",
+  "name": "Dia",
+  "providers": [
+    "dia"
+  ],
+  "summary": {
+    "zh": "非官方 magpie 供应商插件：用你自己的 Dia 账号在浏览器里登录官方 Atlassian 页，把 Dia 内置的 7 个 Claude 模型接进 magpie —— 端到端加密、真浏览器最后一跳、流式与工具桥接；额度走 subscription/v2/usage，试用期显示百分比。",
+    "en": "Unofficial magpie provider plugin for Dia: sign in to your own Dia account on Atlassian's official page and use Dia's 7 built-in Claude models in magpie — end-to-end encrypted bodies, a real-browser last hop, streaming and tool bridging; usage comes from subscription/v2/usage (a percentage during the trial)."
+  }
+}

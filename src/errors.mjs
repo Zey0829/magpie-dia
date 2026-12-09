@@ -1,0 +1,71 @@
+/**
+ * 错误：每条都带稳定 code（机器读）与一句人话（人读），
+ * 并且能按 Anthropic 的形状吐出去 —— 上游的原始消息优先，不自己编。
+ */
+export const CODES = {
+  NETWORK: "dia_network",
+  BLOCKED: "dia_blocked",
+  COUNTERABUSE: "dia_counterabuse",
+  BANNED: "dia_banned",
+  UNAUTHORIZED: "dia_unauthorized",
+  RATE_LIMITED: "dia_rate_limited",
+  QUOTA: "dia_quota",
+  UPSTREAM: "dia_upstream",
+  WATCHTOWER: "dia_watchtower",
+  TIMEOUT: "dia_timeout",
+  CHROMIUM: "dia_chromium",
+  BAD_REQUEST: "dia_bad_request",
+}
+
+export class DiaError extends Error {
+  constructor(message, { code = CODES.UPSTREAM, status = 0, body = null, signIn = "" } = {}) {
+    super(message)
+    this.name = "DiaError"
+    this.code = code
+    this.status = status
+    this.body = body
+    this.signIn = signIn
+  }
+}
+
+export function describe(err) {
+  if (err instanceof DiaError) return { code: err.code, message: err.message, status: err.status }
+  return { code: CODES.UPSTREAM, message: String(err?.message || err), status: 0 }
+}
+
+/** Anthropic 的错误信封；magpie 会把 message 原样显示给用户。 */
+export function anthropicError(err, fallbackStatus = 502) {
+  const { code, message, status } = describe(err)
+  const httpStatus = status >= 400 && status < 600 ? status : fallbackStatus
+  return {
+    status: httpStatus,
+    body: {
+      type: "error",
+      error: { type: code.replace(/^dia_/, ""), message, code },
+    },
+  }
+}
+
+/**
+ * 470 其实是两类，不能混为一谈（两份反推实现的分歧就在这）：
+ *   `suspicious_activity` → 账号被封：换号或申诉，重试一万次也没用
+ *   `counterabuse`        → 传输层判定：等一会儿、换回真浏览器还有救
+ * 混成一类会让「号已经封了」的用户一直看到「稍等十分钟」。
+ */
+export function classify470(text) {
+  const low = String(text || "").toLowerCase()
+  if (low.includes("suspicious_activity")) return "banned"
+  return "counterabuse"
+}
+
+export function isCounterAbuse(status, text) {
+  if (status === 470) return true
+  const low = String(text || "").toLowerCase()
+  return low.includes("counterabuse") || low.includes("suspicious_activity")
+}
+
+export function isCloudflareBlock(status, text) {
+  if (status !== 403) return false
+  const low = String(text || "").toLowerCase()
+  return ["attention required", "just a moment", "cf-error", "ray id", "cloudflare"].some((m) => low.includes(m))
+}

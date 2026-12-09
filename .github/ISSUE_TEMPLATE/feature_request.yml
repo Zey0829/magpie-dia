@@ -1,0 +1,59 @@
+name: 功能请求
+description: 想要某个能力、某个客户端的兼容、某处界面改动
+title: "[feat] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > 先说清一件事：这个插件**故意不开任何开关**。真浏览器通道、工具过滤、工具桥接都是
+        > 「不这么做就坏」的固定行为，做成选项只会让人关掉再怪插件。想加开关的请求大概率不会被接受，
+        > 但想改**默认行为**的请求很欢迎。
+        >
+        > 另外：**不要贴 token、cookie、邮箱、完整回调地址**。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到的是什么问题
+      description: 描述场景，不要先给方案。「我在 X 客户端里想要 Y，现在只能 Z」
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你希望它怎么做
+      description: 有具体形态就写出来；没有就写「不知道，但希望解决上面那个问题」
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及哪一块
+      options:
+        - 登录 / 账号
+        - 额度
+        - 模型表
+        - 工具调用
+        - 流式输出
+        - 错误码 / 文案
+        - 文档
+        - 其它
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 你试过别的办法吗
+      description: 比如换客户端、换模型、改环境变量
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: 你愿意自己提 PR 吗
+      options:
+        - label: 愿意，但需要有人指一下改哪个文件
+        - label: 愿意，我已经读过 CONTRIBUTING.md
+        - label: 暂时不，只提需求

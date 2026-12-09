@@ -1,0 +1,113 @@
+name: Bug 报告
+description: 插件不工作、报错、登录失败、额度读不到、工具不生效等
+title: "[bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > ## ⚠️ 不要贴 token、cookie、邮箱、完整回调地址
+        >
+        > 这些内容一旦贴进公开 issue，等于把账号交给所有人。贴日志前请自己删掉：
+        > `authorization` / `Bearer …`、`cookie`、`x-dia-device-id`、邮箱、
+        > `auth.diabrowser.com/sso?code=…&state=…` 整条地址、refreshToken。
+        >
+        > 报之前请先做两件事：[读错误码表](https://github.com/Zey0829/magpie-dia/blob/main/ERROR-CODES.md)、
+        > 跑 `node scripts/doctor.mjs`（只读，不花额度）。这两步能解决大部分问题。
+
+  - type: input
+    id: magpie-version
+    attributes:
+      label: magpie 宿主版本
+      description: 界面里能看到，或 `magpie --version`
+      placeholder: "0.1.6013"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin-version
+    attributes:
+      label: 插件版本
+      description: `package.json` 的 `version`，或 `magpie plugin list` 里显示的版本
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: client
+    attributes:
+      label: 用的哪个客户端
+      options:
+        - Claude Code
+        - Claude Desktop
+        - Cherry Studio
+        - Codex
+        - Cline / Roo Code
+        - 其它（在下面补充）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: error-code
+    attributes:
+      label: 错误码（`dia_*`）
+      description: 完整清单见 ERROR-CODES.md。没有任何错误码就写「无」
+      placeholder: "dia_counterabuse"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 越具体越好：点了什么、等了多久、第几次失败
+      placeholder: |
+        1. 在 magpie 里点「浏览器授权登录 Dia」
+        2. 用 Dia 账号登完，窗口显示「登录完成」
+        3. 在 Claude Code 里选 dia/claude-opus-5-5 发一句话
+        4. 期望：正常回复；实际：报 dia_…
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor 输出（已脱敏）
+      description: 跑 `node scripts/doctor.mjs`（**不要加 `--probe`**）后整段贴上来
+      render: text
+      placeholder: |
+        OK  浏览器          C:\…\msedge.exe
+        OK  代理 7897       本机 Clash mixed 端口在监听
+        NO  网关 3425       connect ECONNREFUSED
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志（已脱敏）
+      description: 只贴相关几行。默认日志是一行一 JSON，`DIA_DEBUG=1` 才有 info
+      render: text
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我读过 ERROR-CODES.md，并跑过 `node scripts/doctor.mjs`（不带 --probe）
+          required: true
+        - label: 我贴出的内容里没有 token、cookie、邮箱、完整回调地址、设备 id
+          required: true
+        - label: 我知道这是非官方插件，上游反滥用可能导致限流甚至封号，风险自担
+          required: true

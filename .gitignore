@@ -1,0 +1,7 @@
+node_modules/
+smoke-report.json
+*.log
+.DS_Store
+cdp-endpoint.json
+.ref/
+docs/ui-refs/

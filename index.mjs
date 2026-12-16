@@ -42,6 +42,10 @@ import { ChromiumTransport } from "./src/chromium.mjs"
 import { browserLogin } from "./src/browser-login.mjs"
 import { createBridgeRewriter } from "./src/bridge-stream.mjs"
 import { createRejectionBrake } from "./src/brake.mjs"
+import { createBrakeLedger } from "./src/brake-store.mjs"
+import { createUsageCache } from "./src/usage-cache.mjs"
+import { classifyUpstreamError } from "./src/status.mjs"
+import { log } from "./src/log.mjs"
 import { configModels, staticCatalog } from "./src/models.mjs"
 import { fetchUsage } from "./src/usage.mjs"
 
@@ -83,7 +87,7 @@ function refreshBrakeFor(refreshToken) {
   const key = fingerprint(String(refreshToken || ""))
   let brake = runtime.refreshBrakes.get(key)
   if (brake) return { key, brake }
-  brake = createRejectionBrake()
+  brake = createRejectionBrake({ now: () => Date.now() })
   brake.restore(readBrakeLedger()[key])
   runtime.refreshBrakes.set(key, brake)
   return { key, brake }
@@ -123,24 +127,50 @@ const runtime = {
   device: null,
   chromium: null,
   keys: new Map(), // token 指纹 → { sessionKey, kms, at }
-  // 风控闸：被 470/403 拒过就安静一段时间，冷却期内一个字节都不发
-  brake: createRejectionBrake(),
+  // 风控账本：按账号分开、落盘，跨短命宿主进程生效（冷却期内一个字节都不发）
+  chatBrakes: createBrakeLedger({ file: () => path.join(stateDirNow(), "chat-brake.json") }),
   // 续期单独一道闸（按账号一份）：续期走真浏览器通道，被拒一次就会连带拉起一台 520MB 的浏览器。
   // 冷却期内直接失败返回，既不发请求，也不去拉浏览器。状态落盘，跨宿主生效。
   refreshBrakes: new Map(),
+  // 额度读取缓存：成功 60 秒、失败 5 秒、并发合并
+  usageCache: createUsageCache({ now: () => Date.now() }),
+  lastBrakeState: { until: 0, reason: "", hits: 0 },
+}
+
+function accountKeyFor(auth) {
+  const raw = String(auth?.refresh || auth?.accountId || auth?.access || "anonymous")
+  return `acct:${fingerprint(raw)}`
+}
+
+const BRAKE_ERROR = {
+  counterabuse: { code: CODES.COUNTERABUSE, status: 470 },
+  banned: { code: CODES.BANNED, status: 470 },
+  blocked: { code: CODES.BLOCKED, status: 403 },
+}
+
+function brakedToError(braked) {
+  const m = BRAKE_ERROR[braked?.code] || BRAKE_ERROR.blocked
+  return new DiaError(braked?.message || "风控冷却中，稍后再试。", { code: m.code, status: m.status })
+}
+
+function tripChatBrake(accountKey, kind) {
+  const out = runtime.chatBrakes.trip(accountKey, kind)
+  runtime.lastBrakeState = out
+  return out
 }
 
 function device() {
-  runtime.device ??= createDeviceIdentity({ stateDir: STATE_DIR })
+  runtime.device ??= createDeviceIdentity({ stateDir: stateDirNow() })
   return runtime.device
 }
 
 function chromium() {
   const timeout = Number(process.env.DIA_BROWSER_TIMEOUT_MS)
   // 聊完之后让浏览器自己收工：以前它一直挂到下次重启，11 个进程、约 520MB。
-  const idle = Number(process.env.DIA_BROWSER_IDLE_MS)
+  const idleRaw = String(process.env.DIA_BROWSER_IDLE_MS ?? "").trim()
+  const idle = idleRaw === "" ? Number.NaN : Number(idleRaw)
   runtime.chromium ??= new ChromiumTransport({
-    stateDir: STATE_DIR,
+    stateDir: stateDirNow(),
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : 300_000,
     idleMs: Number.isFinite(idle) && idle >= 0 ? idle : 10 * 60 * 1000,
   })
@@ -207,14 +237,9 @@ async function sendWithFallback(input, url, makeRequest, hopOptions = {}) {
   const ordered = all.filter((hop) => hopUsable(hop.name))
   // 全被熔断时 fail-open：拿最靠前的那条再试一次，别让过时的熔断把 provider 弄死
   const candidates = ordered.length > 0 ? ordered : all.slice(0, 1)
+  // 请求体与头只生成一次：重试时不能换 traceparent / message-id 之类的形状
+  const request = await makeRequest()
   for (const hop of candidates) {
-    let request
-    try {
-      request = await makeRequest()
-    } catch (err) {
-      lastErr = err
-      continue
-    }
     let res
     try {
       res = await hop.send(url, request)
@@ -224,6 +249,8 @@ async function sendWithFallback(input, url, makeRequest, hopOptions = {}) {
         lastErr = err
         continue
       }
+      // 已经发到上游之后的超时/中断：不能换通道重发同一单
+      if (err?.dispatched) throw err
       lastErr = new DiaError(`通道 ${hop.name} 发出失败：${err.message}`, { code: CODES.NETWORK })
       continue
     }
@@ -231,40 +258,36 @@ async function sendWithFallback(input, url, makeRequest, hopOptions = {}) {
     // 只要上游**给过 HTTP 回答**，就绝不再换通道重发。
     // 403 是出口被封、470 是风控判定 —— 两者都说明「这一单已经被看见了」，
     // 换个身份再发一遍只是把自己往封号上推。只有「根本没连上」才允许换通道。
-    if (res.status === COUNTERABUSE_STATUS || res.status === 403) {
+    if (res.status === COUNTERABUSE_STATUS) {
       const peek = await res.clone().text().catch(() => "")
-      if (isCounterAbuse(res.status, peek) || isCloudflareBlock(res.status, peek)) {
-        noteHopFailure(hop.name)
-        if (res.status === COUNTERABUSE_STATUS) {
-          if (classify470(peek) === "banned") {
-            throw new DiaError(
-              "上游把这次调用标成可疑活动（470 suspicious_activity）：可能是账号被标记，也可能只是传输层。本机 Win10 装不了官方客户端（要求 Win11），去一台 Win11/Mac 上登官方端试一句：能聊＝传输层，稍后再试；聊不了＝真封，换号。",
-              { code: CODES.BANNED, status: res.status, body: peek.slice(0, 300) },
-            )
-          }
-          throw new DiaError(
-            "上游把这个请求判成非官方客户端（470 counterabuse）。已停止重试，避免继续刺激风控 —— " +
-              "等几分钟再试；反复触发有封号风险。",
-            { code: CODES.COUNTERABUSE, status: res.status, body: peek.slice(0, 300) },
-          )
-        }
+      noteHopFailure(hop.name)
+      if (classify470(peek) === "banned") {
+        throw new DiaError(
+          "上游把这次调用标成可疑活动（470 suspicious_activity）：可能是账号被标记，也可能只是传输层。本机 Win10 装不了官方客户端（要求 Win11），去一台 Win11/Mac 上登官方端试一句：能聊＝传输层，稍后再试；聊不了＝真封，换号。",
+          { code: CODES.BANNED, status: res.status, body: peek.slice(0, 300) },
+        )
+      }
+      throw new DiaError(
+        "上游把这个请求判成非官方客户端（470 counterabuse）。已停止重试，避免继续刺激风控 —— " +
+          "等几分钟再试；反复触发有封号风险。",
+        { code: CODES.COUNTERABUSE, status: res.status, body: peek.slice(0, 300) },
+      )
+    }
+    if (res.status === 403) {
+      const peek = await res.clone().text().catch(() => "")
+      noteHopFailure(hop.name)
+      if (isCloudflareBlock(res.status, peek)) {
         throw new DiaError(
           "被 Cloudflare 挡在门外（403）：这个出口 IP 被上游拒了。已停止重试（换通道重发会加重风控）。" +
             "换个节点再试，别连点。",
           { code: CODES.BLOCKED, status: res.status, body: peek.slice(0, 300) },
         )
-        lastErr = new DiaError(
-          res.status === COUNTERABUSE_STATUS
-            ? "上游把这个请求判成非官方客户端（470 counterabuse）。只有真 Chromium 发出去才过 —— 确认本机装了 Edge/Chrome（本机没有浏览器时插件会退回纯 Node，几乎必被拦）。"
-            : "被 Cloudflare 挡在门外（403）：这个出口 IP 被拒了，换个节点再试。",
-          {
-            code: res.status === COUNTERABUSE_STATUS ? CODES.COUNTERABUSE : CODES.BLOCKED,
-            status: res.status,
-            body: peek.slice(0, 300),
-          },
-        )
-        continue
       }
+      throw new DiaError(`上游返回 403：${peek.slice(0, 160) || "forbidden"}`, {
+        code: CODES.UPSTREAM,
+        status: 403,
+        body: peek.slice(0, 300),
+      })
     }
     return res
   }
@@ -428,16 +451,54 @@ export const DiaPlugin = async (input = {}) => {
   })
   const accounts = () => createAccountClient({ transport: fallbackTransport(), device: device() })
 
-  async function doChat(requestInput, init, getAuth) {
-    const braked = runtime.brake.check()
-    if (braked) {
-      const mapped = anthropicError(new DiaError(braked.message, { code: braked.code === "counterabuse" ? CODES.COUNTERABUSE : CODES.BLOCKED }))
-      return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: { "content-type": "application/json" } })
+  // 统一续期入口：所有续期（auth.refresh 与粘贴 refreshToken）都过同一道落盘冷却
+  async function refreshAccount(refreshToken, { email = "" } = {}) {
+    // 聊天风控冷却期间不触发续期（续期会拉起浏览器并触达上游）
+    const chatKey = `acct:${fingerprint(String(refreshToken || ""))}`
+    const chatBraked = runtime.chatBrakes.check(chatKey)
+    if (chatBraked) throw Object.assign(new Error(chatBraked.message), { code: `dia_${chatBraked.code}` })
+    const { key, brake } = refreshBrakeFor(refreshToken)
+    const braked = brake.check()
+    if (braked) throw Object.assign(new Error(braked.message), { code: `dia_${braked.code}` })
+    try {
+      const creds = await accounts().refresh(refreshToken, { email })
+      brake.reset()
+      persistBrake(key, brake)
+      return creds
+    } catch (err) {
+      if (err?.status === 400 || err?.status === 401) {
+        throw Object.assign(new Error("Dia 登录已失效，请重新登录"), { signIn: "expired" })
+      }
+      if ([CODES.BLOCKED, CODES.COUNTERABUSE, CODES.BANNED].includes(err?.code)) {
+        brake.trip(String(err.code).replace(/^dia_/, ""))
+        persistBrake(key, brake)
+      }
+      throw err
     }
+  }
 
+  // 登录入口（beginSso / completeSso）也走同一本风控账本，按邮箱分开记
+  const loginKey = (email) => `login:${fingerprint(String(email || "").toLowerCase())}`
+  function checkLoginBrake(email) {
+    const braked = runtime.chatBrakes.check(loginKey(email))
+    if (braked) throw brakedToError(braked)
+  }
+  function tripLoginBrake(email, err) {
+    const kind =
+      err?.code === CODES.BANNED ? "banned" : err?.code === CODES.COUNTERABUSE ? "counterabuse" : err?.code === CODES.BLOCKED ? "blocked" : ""
+    if (kind) runtime.chatBrakes.trip(loginKey(email), kind)
+  }
+
+  async function doChat(requestInput, init, getAuth) {
     const fresh = await getAuth()
     if (!fresh?.access) {
       const mapped = anthropicError(new DiaError("Dia 未登录。", { code: CODES.UNAUTHORIZED }), 401)
+      return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: { "content-type": "application/json" } })
+    }
+    const accountKey = accountKeyFor(fresh)
+    const braked = runtime.chatBrakes.check(accountKey)
+    if (braked) {
+      const mapped = anthropicError(brakedToError(braked))
       return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: { "content-type": "application/json" } })
     }
 
@@ -508,11 +569,7 @@ export const DiaPlugin = async (input = {}) => {
     // 再按预算裁历史（长对话不裁会被上游自己截，截在奇怪的边界上）。
     const repaired = repairToolPairs(incoming.messages)
     const trimmed = trimHistory(repaired, Number(process.env.DIA_HISTORY_TOKENS) > 0 ? Number(process.env.DIA_HISTORY_TOKENS) : 12000)
-    if (process.env.DIA_DEBUG === "1") {
-      console.warn(
-        `dia-plugin history: ${incoming.messages.length} → ${trimmed.length} 条，约 ${estimateTokens(trimmed)} tokens`,
-      )
-    }
+    log.info("history-trim", { from: incoming.messages.length, to: trimmed.length, tokens: estimateTokens(trimmed) })
 
     const payload = buildPayload(
       { ...incoming, system, tools: kept, messages: trimmed },
@@ -523,6 +580,9 @@ export const DiaPlugin = async (input = {}) => {
     try {
       session = await sessionKeyFor(input, fresh.access)
     } catch (err) {
+      if (err?.code === CODES.BANNED) tripChatBrake(accountKey, "banned")
+      else if (err?.code === CODES.COUNTERABUSE) tripChatBrake(accountKey, "counterabuse")
+      else if (err?.code === CODES.BLOCKED) tripChatBrake(accountKey, "blocked")
       const mapped = anthropicError(err)
       return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: { "content-type": "application/json" } })
     }
@@ -548,9 +608,9 @@ export const DiaPlugin = async (input = {}) => {
       }))
     } catch (err) {
       forgetKey(fresh.access)
-      if (err?.code === CODES.BANNED) runtime.brake.trip("banned")
-      else if (err?.code === CODES.COUNTERABUSE) runtime.brake.trip("counterabuse")
-      else if (err?.code === CODES.BLOCKED) runtime.brake.trip("blocked")
+      if (err?.code === CODES.BANNED) tripChatBrake(accountKey, "banned")
+      else if (err?.code === CODES.COUNTERABUSE) tripChatBrake(accountKey, "counterabuse")
+      else if (err?.code === CODES.BLOCKED) tripChatBrake(accountKey, "blocked")
       const mapped = anthropicError(err)
       return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: { "content-type": "application/json" } })
     }
@@ -563,25 +623,28 @@ export const DiaPlugin = async (input = {}) => {
         const plain = openErrorBody(text, session.sessionKey, context, { path: CHAT_PATH, status: String(res.status) })
         if (plain) text = plain.toString("utf8")
       }
-      if (res.status === COUNTERABUSE_STATUS) runtime.brake.trip(classify470(text) === "banned" ? "banned" : "counterabuse")
-      else if (res.status === 403 || isCloudflareBlock(res.status, text)) runtime.brake.trip("blocked")
+      if (res.status === COUNTERABUSE_STATUS) tripChatBrake(accountKey, classify470(text) === "banned" ? "banned" : "counterabuse")
+      else if (res.status === 403) tripChatBrake(accountKey, "blocked")
       const authIssue = res.status === 401
       const rateLimited = res.status === 429
-      const err = new DiaError(text.slice(0, 400) || `上游 HTTP ${res.status}`, {
-        code: authIssue ? CODES.UNAUTHORIZED : rateLimited ? CODES.RATE_LIMITED : CODES.UPSTREAM,
-        status: res.status,
-        body: text.slice(0, 400),
-      })
+      const semantic = classifyUpstreamError(res.status, text)
+      const err = semantic
+        ? new DiaError(semantic.message, { code: semantic.code, status: semantic.status, body: text.slice(0, 400) })
+        : new DiaError(text.slice(0, 400) || `上游 HTTP ${res.status}`, {
+            code: authIssue ? CODES.UNAUTHORIZED : rateLimited ? CODES.RATE_LIMITED : CODES.UPSTREAM,
+            status: res.status,
+            body: text.slice(0, 400),
+          })
       const mapped = anthropicError(err)
       const outHeaders = { "content-type": "application/json" }
-      if (authIssue) outHeaders["X-Magpie-Sign-In"] = "expired"
+      if (authIssue || semantic?.code === CODES.UNAUTHORIZED) outHeaders["X-Magpie-Sign-In"] = "expired"
       // 限流把上游的等待时间原样带回去，宿主据此换号或让路
       const retryAfter = res.headers.get("retry-after")
       if (retryAfter) outHeaders["Retry-After"] = retryAfter
       return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: outHeaders })
     }
 
-    runtime.brake.reset() // 真拿到 200 就说明这条路是通的
+    runtime.chatBrakes.reset(accountKey) // 真拿到 200 就说明这个号这条路是通的
     // 上游用这个头声明「响应是否加密」。没说就沿用旧行为（一律尝试解），
     // 明确说 false 就按明文 SSE 透传 —— 免得把明文当密文全丢掉。
     const encryptedFlag = String(res.headers.get("x-response-encrypted") || "").toLowerCase()
@@ -598,7 +661,9 @@ export const DiaPlugin = async (input = {}) => {
       try {
         respContext = parseContextHeader(respCtxHeader)
       } catch {
-        respContext = context
+        log.warn("response-context-invalid", { bytes: String(respCtxHeader).length })
+        const mapped = anthropicError(new DiaError("上游响应的 x-bcny-encryption-context 无法解析。", { code: CODES.WATCHTOWER }))
+        return new Response(JSON.stringify(mapped.body), { status: mapped.status, headers: { "content-type": "application/json" } })
       }
     }
 
@@ -636,6 +701,23 @@ export const DiaPlugin = async (input = {}) => {
             } else {
               controller.enqueue(encoder.encode(JSON.stringify(aggregate(collected, model))))
             }
+            const sawTurn = collected.some((f) =>
+              ["content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "error"].includes(f.event),
+            )
+            if (wantedStream && !rewriter && !sawTurn && collected.some((f) => f.event === "message_start")) {
+              // 上游 taint 空回合：200 但只有 message_start + 私有事件。补一个合法收尾，别给半截流。
+              log.warn("empty-turn", { events: [...new Set(collected.map((f) => f.event))].join(",") })
+              controller.enqueue(
+                encoder.encode(
+                  sseRaw(
+                    "message_delta",
+                    JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } }),
+                  ),
+                ),
+              )
+              controller.enqueue(encoder.encode(sseRaw("message_stop", JSON.stringify({ type: "message_stop" }))))
+            }
+            if (decryptor.dropped > 0) log.warn("sse-dropped", { dropped: decryptor.dropped, frames: collected.length })
             if (collected.length === 0 && decryptor.dropped > 0) {
               // 一帧都没解开 = 密钥或 context 对不上，缓存留着只会继续错
               forgetKey(fresh.access)
@@ -693,6 +775,8 @@ export const DiaPlugin = async (input = {}) => {
       provider: PROVIDER,
       icon: ICON,
       maxConcurrency: 2,
+      // 不让宿主在后台为闲置账号自动续期：续期要走真浏览器通道并触碰上游风控
+      keepAlive: false,
       refreshLead: 5 * 60_000,
 
       methods: [
@@ -713,9 +797,24 @@ export const DiaPlugin = async (input = {}) => {
               async callback() {
                 try {
                   const got = await browserLogin({
-                    beginSso: (email) => client.beginSso(email),
+                    beginSso: async (email) => {
+                      checkLoginBrake(email)
+                      try {
+                        return await client.beginSso(email)
+                      } catch (err) {
+                        tripLoginBrake(email, err)
+                        throw err
+                      }
+                    },
                   })
-                  const creds = await client.completeSso({ email: got.email, code: got.code, state: got.state })
+                  checkLoginBrake(got.email)
+                  let creds
+                  try {
+                    creds = await client.completeSso({ email: got.email, code: got.code, state: got.state })
+                  } catch (err) {
+                    tripLoginBrake(got.email, err)
+                    throw err
+                  }
                   return {
                     type: "success",
                     access: creds.access,
@@ -748,7 +847,14 @@ export const DiaPlugin = async (input = {}) => {
           ],
           async authorize(inputs) {
             const email = String(inputs?.email || "").trim()
-            const flow = await accounts().beginSso(email)
+            checkLoginBrake(email)
+            let flow
+            try {
+              flow = await accounts().beginSso(email)
+            } catch (err) {
+              tripLoginBrake(email, err)
+              throw err
+            }
             return {
               url: flow.redirectUrl,
               instructions:
@@ -758,6 +864,7 @@ export const DiaPlugin = async (input = {}) => {
               async callback(codeInput) {
                 const { code, state } = parseCallbackInput(codeInput, flow.state)
                 if (!code) return { type: "failed", error: "没有读到 code" }
+                checkLoginBrake(flow.email)
                 try {
                   const creds = await accounts().completeSso({ email: flow.email, code, state })
                   return {
@@ -769,6 +876,7 @@ export const DiaPlugin = async (input = {}) => {
                     uid: creds.userId || "",
                   }
                 } catch (err) {
+                  tripLoginBrake(flow.email, err)
                   return { type: "failed", error: String(err?.message || err) }
                 }
               },
@@ -797,7 +905,7 @@ export const DiaPlugin = async (input = {}) => {
                 const refreshToken = String(codeInput || token || "").trim()
                 if (!refreshToken) return { type: "failed", error: "没有 refresh token" }
                 try {
-                  const creds = await accounts().refresh(refreshToken)
+                  const creds = await refreshAccount(refreshToken)
                   return {
                     type: "success",
                     access: creds.access,
@@ -818,32 +926,12 @@ export const DiaPlugin = async (input = {}) => {
       /** ③ 续期。被风控拦住 ≠ 登录失效：只有 400/401 才标 expired。 */
       async refresh(auth) {
         if (!auth?.refresh) return undefined
-        // 刚被拒过就先别试：续期排在真浏览器通道上，每重试一次就重新拉起一台浏览器去撞同一堵墙。
-        // 实测 18:52–19:05 那几十分钟就是这样：每个短命宿主轮流续期，各自起一台。
-        const { key, brake } = refreshBrakeFor(auth.refresh)
-        const braked = brake.check()
-        if (braked) {
-          throw Object.assign(new Error(braked.message), { code: `dia_${braked.code}` })
-        }
-        try {
-          const creds = await accounts().refresh(auth.refresh, { email: auth.accountId || "" })
-          brake.reset()
-          persistBrake(key, brake)
-          return {
-            access: creds.access,
-            refresh: creds.refresh || auth.refresh,
-            expires: creds.expires,
-            ...(creds.email ? { accountId: creds.email } : {}),
-          }
-        } catch (err) {
-          if (err?.status === 400 || err?.status === 401) {
-            throw Object.assign(new Error("Dia 登录已失效，请重新登录"), { signIn: "expired" })
-          }
-          if (err?.code === CODES.BLOCKED || err?.code === CODES.COUNTERABUSE || err?.code === CODES.BANNED) {
-            brake.trip(String(err.code).replace(/^dia_/, ""))
-            persistBrake(key, brake)
-          }
-          throw err
+        const creds = await refreshAccount(auth.refresh, { email: auth.accountId || "" })
+        return {
+          access: creds.access,
+          refresh: creds.refresh || auth.refresh,
+          expires: creds.expires,
+          ...(creds.email ? { accountId: creds.email } : {}),
         }
       },
 
@@ -859,27 +947,35 @@ export const DiaPlugin = async (input = {}) => {
         }
       },
 
-      /** ⑤ 额度。 */
+      /** ⑤ 额度。读不到就如实说，不编数字。 */
       async usage(getAuth) {
         const auth = await getAuth()
         if (!auth?.access) return { error: "未登录", windows: [] }
+        const accountKey = accountKeyFor(auth)
+        // 额度有独立的 usage: 冷却键，不把辅助端点的 403/470 用来停聊天/登录
+        const usageKey = `usage:${accountKey}`
+        const braked = runtime.chatBrakes.check(accountKey) || runtime.chatBrakes.check(usageKey)
+        if (braked) return { error: braked.message, windows: [] }
         try {
-          // 额度是装饰：只搭已经开着的浏览器，绝不为此新起一台（实测 11 个进程、约 520MB），
-          // 也不走裸 Node —— 这个辅助端点用 Node 撞上去吃过 470，不值得为一行百分比冒险。
-          return await fetchUsage({
-            transport: fallbackTransport({ launch: false, allowNode: false }),
-            token: auth.access,
-            device: device(),
-          })
+          return await runtime.usageCache.get(accountKey, () =>
+            // 额度是装饰：只搭已经开着的浏览器，绝不为此新起一台（实测 11 个进程、约 520MB），
+            // 也不走裸 Node —— 这个辅助端点用 Node 撞上去吃过 470，不值得为一行百分比冒险。
+            fetchUsage({
+              transport: fallbackTransport({ launch: false, allowNode: false }),
+              token: auth.access,
+              device: device(),
+            }),
+          )
         } catch (err) {
+          if ([CODES.BLOCKED, CODES.COUNTERABUSE, CODES.BANNED].includes(err?.code)) {
+            const kind = err.code === CODES.COUNTERABUSE ? "counterabuse" : "blocked"
+            const out = runtime.chatBrakes.trip(usageKey, kind)
+            runtime.lastBrakeState = out
+          }
           if (err?.reason === "no-launch") {
             // 不能编 0%：那等于告诉路由「这个号满额」
             return { error: "没有正在运行的浏览器通道；聊过一次之后额度会自己读到。", windows: [] }
           }
-          // 注意：额度端点上的 470 不拿来触发封禁闸。
-          // 同一个 470 在辅助端点上可能只是传输层判定，用它把一个号停一天代价太大；
-          // 真的封了，聊天路径会自己撞上 470 并触发闸门。
-          // 不能编 0%：那等于告诉路由「这个号满额」
           return { error: String(err?.message || err), windows: [] }
         }
       },
@@ -905,7 +1001,9 @@ export const DiaPlugin = async (input = {}) => {
 /** 仅测试用：把模块级状态（风控闸、会话密钥缓存）清回初始，避免用例之间互相污染。 */
 export const _testing = {
   resetRuntime() {
-    runtime.brake.reset()
+    runtime.chatBrakes.clearAll()
+    runtime.lastBrakeState = { until: 0, reason: "", hits: 0 }
+    runtime.usageCache.clear()
     runtime.refreshBrakes.clear()
     // 冷却已经落盘，用例之间要把它也清掉，否则下一个用例一上来就是「被拒过」
     try {
@@ -923,6 +1021,6 @@ export const _testing = {
     runtime.chromium = null
   },
   brakeState() {
-    return runtime.brake.state
+    return runtime.lastBrakeState
   },
 }

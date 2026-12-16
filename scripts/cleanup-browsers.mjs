@@ -1,23 +1,19 @@
-// 只清理**我们自己起过**的浏览器：认 cdp-endpoint.json 里记的 pid，别的一概不碰。
+// 只清理**我们自己起过**的浏览器：认 cdp-endpoint.json 里记的 pid + profileDir，
+// 并核对进程命令行确实带着该 profile，别的一概不碰（PID 被复用时不会误杀）。
 // 用法：node scripts/cleanup-browsers.mjs [--dry] [--clear-brake]
-//
-//   --clear-brake  把续期冷却记录删掉。
-//                  什么时候用：换了节点、换了账号、或者确定上游已经不拦了，却还在等冷却。
-//                  只删「冷却」这一个缓存文件，不动设备身份与登录态。
 import fs from "node:fs"
 import path from "node:path"
-import { execFileSync } from "node:child_process"
+import { verifyOwnedProcess, killProcessTree } from "../src/chromium.mjs"
 
 const dry = process.argv.includes("--dry")
 const clearBrake = process.argv.includes("--clear-brake")
 const home = process.env.USERPROFILE || process.env.HOME || ""
 const dirs = [
-  path.join(home, ".config", "magpie", "dia"),
   ...(process.env.DIA_STATE_DIR ? [process.env.DIA_STATE_DIR] : []),
+  path.join(home, ".config", "magpie", "dia"),
 ]
-
 const seen = new Set()
-for (const dir of dirs) {
+for (const dir of new Set(dirs)) {
   const file = path.join(dir, "cdp-endpoint.json")
   if (!fs.existsSync(file)) continue
   let record
@@ -27,37 +23,41 @@ for (const dir of dirs) {
     continue
   }
   const pid = Number(record?.pid)
+  const profileDir = String(record?.profileDir || "")
   if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid)) continue
   seen.add(pid)
-  let name = ""
+  let alive = true
   try {
-    name = execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8" })
+    process.kill(pid, 0)
   } catch {
-    name = ""
+    alive = false
   }
-  const isBrowser = /msedge\.exe|chrome\.exe|chromium/i.test(name)
-  if (!isBrowser) {
-    // 记录指向的进程已经不在了 —— 这条记录本身就是垃圾，删掉省得下一轮白探一次
-    console.log(`skip ${pid}（不是浏览器，或已经退出）`)
+  if (!alive) {
+    console.log(`skip ${pid}（进程已退出）`)
     if (!dry) {
       try {
         fs.rmSync(file, { force: true })
         console.log(`removed stale ${path.basename(file)}`)
       } catch {
-        // 删不掉就算了
+        // ignore
       }
     }
+    continue
+  }
+  if (!verifyOwnedProcess(pid, profileDir)) {
+    console.log(`skip ${pid}（无法核对命令行属于本插件 profile，不杀）`)
     continue
   }
   if (dry) {
     console.log(`would stop ${pid}`)
     continue
   }
+  if (killProcessTree(pid)) console.log(`stopped ${pid}`)
+  else console.log(`failed ${pid}`)
   try {
-    execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" })
-    console.log(`stopped ${pid}`)
+    fs.rmSync(file, { force: true })
   } catch {
-    console.log(`failed ${pid}`)
+    // ignore
   }
 }
 console.log("done")
@@ -65,18 +65,20 @@ console.log("done")
 if (clearBrake) {
   let removed = 0
   for (const dir of new Set(dirs)) {
-    const file = path.join(dir, "refresh-brake.json")
-    if (!fs.existsSync(file)) continue
-    if (dry) {
-      console.log(`would remove ${file}`)
-      continue
-    }
-    try {
-      fs.rmSync(file, { force: true })
-      removed += 1
-      console.log(`removed ${file}`)
-    } catch {
-      console.log(`failed ${file}`)
+    for (const name of ["refresh-brake.json", "chat-brake.json", "probe-brake.json", "probe-brake.json.lock"]) {
+      const file = path.join(dir, name)
+      if (!fs.existsSync(file)) continue
+      if (dry) {
+        console.log(`would remove ${file}`)
+        continue
+      }
+      try {
+        fs.rmSync(file, { force: true })
+        removed += 1
+        console.log(`removed ${file}`)
+      } catch {
+        console.log(`failed ${file}`)
+      }
     }
   }
   console.log(removed || dry ? "brake cleared" : "no brake record")

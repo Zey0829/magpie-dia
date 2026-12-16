@@ -34,3 +34,24 @@ test("嵌套再深也能挑到，但不无限递归", () => {
 test("没有任何关心字段时返回空对象", () => {
   assert.deepEqual(pickInteresting({ hello: "world", n: 1 }), {})
 })
+
+test("字符串值不落盘；默认关闭，只有 DIA_CAPTURE_PRIVATE=1 才写文件", async () => {
+  const { capturePrivateEvent } = await import("../src/private-capture.mjs")
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dia-capture-"))
+  const oldDir = process.env.DIA_STATE_DIR
+  const oldFlag = process.env.DIA_CAPTURE_PRIVATE
+  process.env.DIA_STATE_DIR = dir
+  delete process.env.DIA_CAPTURE_PRIVATE
+  assert.equal(capturePrivateEvent("session_metadata", { quota_note: "secret text", tasks_remaining: 3 }), null)
+  assert.equal(fs.existsSync(path.join(dir, "private-events.jsonl")), false, "默认不写")
+  process.env.DIA_CAPTURE_PRIVATE = "1"
+  const got = capturePrivateEvent("session_metadata", { quota_note: "secret text", tasks_remaining: 3 })
+  assert.equal(got["tasks_remaining"], 3)
+  assert.equal(got.quota_note, undefined, "字符串值不记录")
+  const text = fs.readFileSync(path.join(dir, "private-events.jsonl"), "utf8")
+  assert.doesNotMatch(text, /secret text/)
+  if (oldDir === undefined) delete process.env.DIA_STATE_DIR
+  else process.env.DIA_STATE_DIR = oldDir
+  if (oldFlag === undefined) delete process.env.DIA_CAPTURE_PRIVATE
+  else process.env.DIA_CAPTURE_PRIVATE = oldFlag
+})

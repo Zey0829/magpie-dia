@@ -61,13 +61,16 @@ test("只读盘也不会崩（persist 关掉就每次新设备，但不抛）", 
   assert.equal(device.signedHeader(1).startsWith(device.deviceId + ":"), true)
 })
 
-test("坏掉的 device.json 会被当成没有，重新生成而不是抛异常", () => {
+test("坏掉的 device.json 先备份再报错，不静默换新身份", () => {
   const dir = tempDir()
-  fs.writeFileSync(path.join(dir, "device.json"), "{not json")
+  const file = path.join(dir, "device.json")
+  fs.writeFileSync(file, "{not json")
   const device = createDeviceIdentity({ stateDir: dir })
-  assert.ok(device.deviceId)
-  const again = createDeviceIdentity({ stateDir: dir })
-  assert.equal(again.deviceId, device.deviceId, "重写之后应当稳定下来")
+  assert.throws(() => device.deviceId, /设备身份文件损坏/)
+  const backups = fs.readdirSync(dir).filter((f) => f.startsWith("device.json.corrupt-"))
+  assert.equal(backups.length, 1, "原文件要先备份")
+  assert.equal(fs.readFileSync(path.join(dir, backups[0]), "utf8"), "{not json")
+  assert.equal(fs.readFileSync(file, "utf8"), "{not json", "原文件不被覆盖")
 })
 
 function buildSpki(rawPublicKey) {
@@ -75,3 +78,13 @@ function buildSpki(rawPublicKey) {
   const prefix = Buffer.from("302a300506032b6570032100", "hex")
   return Buffer.concat([prefix, rawPublicKey])
 }
+
+test("合法 JSON 但形状不对的 device.json 也先备份再报错，不生成新身份", () => {
+  const dir = tempDir()
+  const file = path.join(dir, "device.json")
+  fs.writeFileSync(file, "{}")
+  const device = createDeviceIdentity({ stateDir: dir })
+  assert.throws(() => device.deviceId, /设备身份文件损坏/)
+  assert.equal(fs.readFileSync(file, "utf8"), "{}", "原文件不被覆盖")
+  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith("device.json.corrupt-")).length, 1)
+})

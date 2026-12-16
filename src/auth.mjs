@@ -6,14 +6,15 @@
  *   2. POST /signin/initialAuth { email, code, state, deviceId, deviceSignature }
  *      → accessToken / refreshToken
  * 续期：POST /signin/refreshToken 必须带 deviceId + deviceSignature，
- * 只发 refreshToken 会被 400 invalid_request（真机 HAR 已核）。
+ * 只发 refreshToken 会被 400 invalid_request（第三方逆向文档记录；本项目自身没有抓包）。
  */
 import {
   AUTH_ORIGIN,
   CLIENT_VERSION,
   CHROME_VERSION,
 } from "./constants.mjs"
-import { DiaError, CODES, isCloudflareBlock, isCounterAbuse } from "./errors.mjs"
+import { DiaError, CODES, classify470, isCloudflareBlock, isCounterAbuse } from "./errors.mjs"
+import { classifyUpstreamError } from "./status.mjs"
 
 export const ACCOUNT_PATHS = {
   method: "/signin/method",
@@ -140,10 +141,13 @@ export function createAccountClient({ transport, device }) {
       data = null
     }
     if (!res.ok) {
-      if (isCounterAbuse(res.status, text)) {
+      if (res.status === 470) {
+        const banned = classify470(text) === "banned"
         throw new DiaError(
-          "账号域把这个请求判成非官方客户端（HTTP 470 counterabuse）。请确认通道走的是真浏览器。",
-          { code: CODES.COUNTERABUSE, status: res.status, body: text.slice(0, 400) },
+          banned
+            ? "账号域回了 470（账号级可疑活动）。若只是传输层问题，稍后再试；否则换账号。"
+            : "账号域把这个请求判成非官方客户端（HTTP 470 counterabuse）。请确认通道走的是真浏览器。",
+          { code: banned ? CODES.BANNED : CODES.COUNTERABUSE, status: res.status, body: text.slice(0, 400) },
         )
       }
       if (isCloudflareBlock(res.status, text)) {
@@ -152,6 +156,8 @@ export function createAccountClient({ transport, device }) {
           { code: CODES.BLOCKED, status: res.status, body: text.slice(0, 400) },
         )
       }
+      const semantic = classifyUpstreamError(res.status, text)
+      if (semantic) throw new DiaError(semantic.message, { code: semantic.code, status: semantic.status, body: text.slice(0, 400) })
       const message = data ? String(data.message || data.error?.message || JSON.stringify(data)) : text.slice(0, 300)
       throw new DiaError(`账号域 HTTP ${res.status}：${message.slice(0, 300)}`, {
         code: res.status === 401 ? CODES.UNAUTHORIZED : CODES.UPSTREAM,

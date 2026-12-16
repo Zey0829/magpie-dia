@@ -63,8 +63,12 @@ test("窗口写法错会在构造时抛，而不是静默坏掉", () => {
 
 test("全部路径都读不到：短提示带上状态码，不编数字", async () => {
   // 离线跑：传一个永远 404 的假 transport，走的就是宿主真实命中的那条兜底分支。
+  let calls = 0
   const transport = {
-    fetch: async () => ({ ok: false, status: 404, text: async () => "" }),
+    fetch: async () => {
+      calls += 1
+      return { ok: false, status: 404, text: async () => "" }
+    },
   }
   await assert.rejects(
     () => fetchUsage({ transport, token: "t", device: { signedHeader: () => "sig" } }),
@@ -77,6 +81,7 @@ test("全部路径都读不到：短提示带上状态码，不编数字", async
       return true
     },
   )
+  assert.equal(calls, 1, "404 也只打 1 次，不再扇出 9 条候选路径")
 })
 
 test("已知端点形状：trialLimit.currentSession 的三个字段翻译成占比窗口", () => {

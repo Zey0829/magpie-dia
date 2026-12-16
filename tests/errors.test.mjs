@@ -48,12 +48,15 @@ test("describe 对非 DiaError 也不炸", () => {
   assert.equal(out.message, "boom")
 })
 
-test("470 必须分成两类：账号封禁 vs 传输风控", () => {
+test("470 必须按 message 分两类：组合体是 counterabuse，账号级词才是封禁", () => {
+  // dia-bridge / dia-gateway / nircikt 记录的真实组合体：code 永远是 suspicious_activity，
+  // 区别在 message。旧代码先匹配 suspicious_activity 会把普通风控误判成封号 60 分钟。
   assert.equal(
-    classify470('{"error":{"code":"suspicious_activity","message":"request blocked by counterabuse"}}'),
-    "banned",
-    "带 suspicious_activity 的是账号封禁",
+    classify470('{"success":false,"error":{"code":"suspicious_activity","status_code":470,"message":"request blocked by counterabuse"}}'),
+    "counterabuse",
   )
+  assert.equal(classify470('{"error":{"code":"suspicious_activity"}}'), "banned", "只有 suspicious_activity 没有 counterabuse 才按封禁")
+  assert.equal(classify470('{"error":{"code":"suspicious_activity","message":"account_mining"}}'), "banned")
   assert.equal(classify470('{"error":{"code":"counterabuse"}}'), "counterabuse")
   assert.equal(classify470(""), "counterabuse", "看不出是封禁时按传输风控处理，别误判成封号")
 })

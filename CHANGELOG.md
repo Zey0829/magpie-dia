@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.1.1 — 2026-12-17（离线加固）
+
+本轮只做离线改动与离线验证；**未向 Dia 上游发任何请求**，未做真机 canary。
+
+- **新增模块**：`src/state-file.mjs`（原子写、Windows ACL 收紧、容错读）、`src/brake-store.mjs`（按账号落盘账本）、`src/status.mjs`（400/422/429 语义映射）、`src/usage-cache.mjs`（成功 60s / 失败 5s / 并发合并）。
+- **风控**：聊天、登录共用 `chat-brake.json`（按账号/邮箱分开落盘）；额度在同一文件里用独立 `usage:` 键冷却，不把辅助端点的 403/470 用来停聊天/登录；续期仍用 `refresh-brake.json`；`doctor --probe` 与 `smoke-transport` 共用 `probe-brake.json`（先占位再发请求，10 分钟冷却）。冷却期映射回原 kind/code/status：`counterabuse` → `dia_counterabuse` 470，`banned` → `dia_banned` 470，`blocked` → `dia_blocked` 403。401/403/470 不跨 hop 重试；已发出（dispatched）后的超时/CDP 中断不重发；请求对象每请求只生成一次。
+- **470 分类**：先看 message；含 `counterabuse` 归传输层；含 `account_mining` / `ai_farming` / `brute_forcing` / `bot_identity` 或只有 `suspicious_activity` 归账号级 `banned`。
+- **额度**：默认只打一次 `POST /subscription/v2/usage`，404/5xx 直接按 `dia_quota` 返回；旧 9 条 GET 候选仅在 `DIA_USAGE_LEGACY_FALLBACK=1` 时启用；额度走风控账本与缓存。
+- **浏览器**：CDP 只连回环（`127.0.0.1` / `localhost` / `::1`）；端点记录必须带 `pid` + `profileDir` + `proxy`，复用前核对 `/json/version` 的 `wsUrl` 一致、pid 存活、proxy 未变；不再回退用户默认 profile（第二个 profile 在系统临时目录 `dia-chromium-*`）；关闭前核对进程命令行包含 `profileDir` 才杀进程树；登录窗口同样校验回环 ws、目录有界重试清理。代理支持 `http` / `https` / `socks5`（`socks5h` 归一为 `socks5`），`DIA_NO_BROWSER_PROXY` 优先，不支持的协议明确报错；浏览器发现增加 Windows 注册表 App Paths 与 `LOCALAPPDATA` 等候选。
+- **设备身份**：原子写，默认目录 ACL 收紧（`icacls` 当前用户 + SYSTEM）；`device.json` 损坏/不可读先备份 `.corrupt-<ts>` 再报错，不静默换身份；状态目录写失败会在 stderr 警告。
+- **隐私**：`private-capture` 默认关闭（`DIA_CAPTURE_PRIVATE=1` 才写），只记数值/布尔与字段名，不记字符串值；日志递归脱敏嵌套对象/数组与值模式（Bearer/JWT/邮箱/回调 code/state/签名等）；`index.mjs` 改用 `log.info`，不再裸 `console.warn`。
+- **空回合**：200 只有 `message_start` + 私有事件时，流式补 `message_delta(stop_reason=end_turn)` + `message_stop` 并记 `log.warn empty-turn`；非流式返回空 `content` 的 message；不重试。响应 `x-bcny-encryption-context` 存在但解析失败报 `dia_watchtower`；缺失时仍沿用旧回退行为。
+- **契约**：`auth.keepAlive=false`；`package.json` 的 `magpie.providers.dia.risk` 声明封号风险（≤300 字符单行）；`files` 加 `assets/icon.svg`；新增 env `DIA_HISTORY_TOKENS`、`DIA_DEBUG`、`DIA_USAGE_LEGACY_FALLBACK`、`DIA_SKIP_ACL`；`count_tokens` 本地估算 `ceil(len/3.6)` 并标 `x-magpie-estimated:1`。
+- **doctor**：默认网关改为 3426 shim（项目规则禁直连 3425），显示聊天冷却/续期冷却/系统时钟粗检，probe 用落盘闸，代理只显示脱敏 host，支持大小写代理 env。
+- **离线自检**：新增 `scripts/contract-snapshot.mjs` + `tests/fixtures/contract-snapshot.json`、`scripts/mutation-check.mjs`（4 变异全部被杀死）；测试 20 个文件、160 用例全过（2026-12-17 本机 Node v24.22.1 离线复跑）；`check.mjs` 输出「21 个源文件、7 个模型、0 个开关、3 种登录」。CI 在 check 后加契约快照与变异测试两步（Node 22/24 都跑）。
+- **文档**：LICENSE 版权改为 `Copyright (c) 2026 Zey0829 and contributors`（保留 MIT）；NOTICE 中 scaffold 版权行标为来源声明/未独立核实。
+- **审查修正**：取消流的 abort 表达式恢复 `JSON.stringify(requestId)`；探测锁记录 pid 并按过期/死进程回收，写入失败返回明确原因；风控账本每次从盘同步并加短写锁；`device.json` 合法 JSON 但形状不对也先备份再报错；额度冷却改独立 `usage:` 键；`dispatched` 在 CDP evaluate 前标记；进程树杀改为等待 taskkill 退出码并重试清理临时 profile。
+- **未做/未验证**：未向 Dia 上游发任何请求，未做真机 canary；`session_metadata` 占位与 `auto_memory:false` 只评估未改请求体；`Task`/`TodoWrite` 未加白名单；`CLIENT_VERSION` 仍是 `1.9.0 (292)` / Chrome 158；未实现 OpenAI 兼容；Windows 实际 ACL 与真实进程清理未在真机验证。
+
 ## 未发布 — 2026-12-09（续期冷却落盘，按账号分开）
 
 观察真机日志发现的：续期每 **80 秒**重来一次，每次重来都顺手拉起一台 520MB 的浏览器。

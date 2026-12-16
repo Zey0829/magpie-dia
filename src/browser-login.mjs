@@ -22,6 +22,7 @@ import { spawn } from "node:child_process"
 
 import { DiaError, CODES } from "./errors.mjs"
 import { chromeUserAgent } from "./auth.mjs"
+import { findChromiumBinary, isLoopbackWebSocket, killProcessTree, verifyOwnedProcess } from "./chromium.mjs"
 
 const CALLBACK_PATTERN = /^https:\/\/auth\.diabrowser\.com\/sso/i
 
@@ -34,32 +35,11 @@ const firstRealEmail = (text) => {
   return ""
 }
 
-const CANDIDATES = [
-  process.env.DIA_CHROMIUM_BIN,
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-  "/usr/bin/google-chrome",
-  "/usr/bin/chromium",
-  "/usr/bin/microsoft-edge",
-]
+export function findLoginBrowser() {
+  return findChromiumBinary()
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-
-export function findLoginBrowser() {
-  for (const candidate of CANDIDATES) {
-    if (!candidate) continue
-    try {
-      if (fs.statSync(candidate).isFile()) return candidate
-    } catch {
-      // 下一个
-    }
-  }
-  return ""
-}
 
 function portOpen(host, port, timeout = 800) {
   return new Promise((resolve) => {
@@ -76,10 +56,14 @@ function portOpen(host, port, timeout = 800) {
 
 async function proxyUrl() {
   const env = process.env
+  if (env.DIA_NO_BROWSER_PROXY) return ""
   const raw = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || ""
   const pick = String(raw).trim()
-  if (pick && /^https?:/i.test(pick)) return pick.replace(/\/+$/, "")
-  if (env.DIA_NO_BROWSER_PROXY) return ""
+  if (pick) {
+    if (/^https?:/i.test(pick)) return pick.replace(/\/+$/, "")
+    if (/^socks5h?:/i.test(pick)) return pick.replace(/^socks5h:/i, "socks5:").replace(/\/+$/, "")
+    throw new DiaError("代理地址协议不支持（只认 http/https/socks5）。", { code: CODES.CHROMIUM })
+  }
   return (await portOpen("127.0.0.1", 7897)) ? "http://127.0.0.1:7897" : ""
 }
 
@@ -139,6 +123,9 @@ export async function browserLogin({ beginSso, startUrl = "", timeoutMs = 240_00
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
     const page = (Array.isArray(targets) ? targets : []).find((t) => t.type === "page")
     if (!page?.webSocketDebuggerUrl) throw new DiaError("登录窗口没有可用的页面。", { code: CODES.CHROMIUM })
+    if (!isLoopbackWebSocket(page.webSocketDebuggerUrl)) {
+      throw new DiaError("登录窗口的 CDP 地址不是回环地址，拒绝连接。", { code: CODES.CHROMIUM })
+    }
 
     ws = new WebSocket(page.webSocketDebuggerUrl)
     await new Promise((resolve, reject) => {
@@ -316,17 +303,25 @@ export async function browserLogin({ beginSso, startUrl = "", timeoutMs = 240_00
       // ignore
     }
     try {
+      // 先树杀（核对命令行），再 child.kill 兜底；反过来主进程先没了，verify 就认不出子进程了
+      if (child.pid && verifyOwnedProcess(child.pid, profile)) killProcessTree(child.pid)
+    } catch {
+      // ignore
+    }
+    try {
       child.kill()
     } catch {
       // ignore
     }
-    setTimeout(() => {
+    // Windows 上文件被占用时立即删除会失败：有界重试；失败留给下次启动/cleanup 提示
+    for (let i = 0; i < 10; i++) {
       try {
         fs.rmSync(profile, { recursive: true, force: true })
+        break
       } catch {
-        // ignore
+        await sleep(200)
       }
-    }, 2_000).unref?.()
+    }
   }
 }
 

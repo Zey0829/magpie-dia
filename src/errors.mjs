@@ -60,6 +60,11 @@ export function anthropicError(err, fallbackStatus = 502) {
  */
 export function classify470(text) {
   const low = String(text || "").toLowerCase()
+  // 2026-12 的第三方记录（dia-bridge / dia-gateway / nircikt）：470 的 body 常同时带
+  // code=suspicious_activity 与 message=request blocked by counterabuse。
+  // 先看 message：counterabuse 是传输层风控；账号级关键词才是封禁。
+  if (low.includes("counterabuse")) return "counterabuse"
+  if (/account_mining|ai_farming|brute_forcing|bot_identity/.test(low)) return "banned"
   if (low.includes("suspicious_activity")) return "banned"
   return "counterabuse"
 }

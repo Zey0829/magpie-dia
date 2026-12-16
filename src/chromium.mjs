@@ -9,11 +9,12 @@
  * 做法：起一个独立 profile 的 headless 实例（随机端口 + CDP），
  * 打开目标 origin 的空白页，在页面里 fetch，把流式 chunk 用轮询搬回 Node。
  */
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import net from "node:net"
 import path from "node:path"
+import os from "node:os"
 import { DiaError, CODES } from "./errors.mjs"
 import { chromeUserAgent } from "./auth.mjs"
 import { createIdleCloser } from "./idle.mjs"
@@ -34,9 +35,55 @@ const CANDIDATES = [
   "/usr/bin/microsoft-edge",
 ]
 
+const REGISTRY_CACHE = new Map()
+
+function registryAppPath(exe) {
+  if (REGISTRY_CACHE.has(exe)) return REGISTRY_CACHE.get(exe)
+  let found = ""
+  if (process.platform === "win32") {
+    const keys = [
+      `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+      `HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+      `HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
+    ]
+    for (const key of keys) {
+      try {
+        const r = spawnSync("reg", ["query", key, "/ve"], { encoding: "utf8", windowsHide: true, timeout: 1500 })
+        if (r.status === 0) {
+          const m = String(r.stdout || "").match(/REG_SZ\s+(.+)$/m)
+          if (m && fs.existsSync(m[1].trim())) {
+            found = m[1].trim()
+            break
+          }
+        }
+      } catch {
+        // reg 不可用就继续找下一条路径
+      }
+    }
+  }
+  REGISTRY_CACHE.set(exe, found)
+  return found
+}
+
 export function findChromiumBinary() {
-  for (const candidate of CANDIDATES) {
-    if (!candidate) continue
+  const candidates = []
+  const push = (p) => {
+    const v = String(p || "").trim()
+    if (v && !candidates.includes(v)) candidates.push(v)
+  }
+  push(process.env.DIA_CHROMIUM_BIN)
+  if (process.platform === "win32") {
+    const roots = [process.env.LOCALAPPDATA, process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"]].filter(Boolean)
+    for (const root of roots) {
+      push(path.join(root, "Google", "Chrome", "Application", "chrome.exe"))
+      push(path.join(root, "Microsoft", "Edge", "Application", "msedge.exe"))
+      push(path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+      push(path.join(root, "Chromium", "Application", "chrome.exe"))
+    }
+    for (const exe of ["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe"]) push(registryAppPath(exe))
+  }
+  for (const candidate of CANDIDATES) push(candidate)
+  for (const candidate of candidates) {
     try {
       if (fs.statSync(candidate).isFile()) return candidate
     } catch {
@@ -44,6 +91,94 @@ export function findChromiumBinary() {
     }
   }
   return ""
+}
+
+/** 只允许连回环地址上的 CDP，避免把带凭据的最后一跳交给别的机器的调试端口。 */
+export function isLoopbackWebSocket(wsUrl) {
+  try {
+    const u = new URL(String(wsUrl))
+    if (u.protocol !== "ws:" && u.protocol !== "wss:") return false
+    const host = u.hostname.toLowerCase()
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]"
+  } catch {
+    return false
+  }
+}
+
+function assertLoopbackWs(wsUrl) {
+  if (!isLoopbackWebSocket(wsUrl)) {
+    throw new DiaError("拒绝连接非回环地址的 CDP 调试端口。", { code: CODES.CHROMIUM })
+  }
+  return wsUrl
+}
+
+/** 杀进程前核对命令行确实属于本插件的 profile，PID 被复用时不会误杀。 */
+export function verifyOwnedProcess(pid, profileDir) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0 || !profileDir) return false
+  try {
+    process.kill(n, 0)
+  } catch {
+    return false
+  }
+  const needle = String(profileDir)
+  if (process.platform === "win32") {
+    const pwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+    if (!fs.existsSync(pwsh)) return false
+    try {
+      const r = spawnSync(
+        pwsh,
+        ["-NoProfile", "-NonInteractive", "-Command", `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${n}'; if ($p) { $p.CommandLine }`],
+        { encoding: "utf8", windowsHide: true, timeout: 5000 },
+      )
+      if (r.status !== 0) return false
+      return String(r.stdout || "").includes(needle)
+    } catch {
+      return false
+    }
+  }
+  try {
+    if (fs.existsSync(`/proc/${n}/cmdline`)) {
+      const cmd = fs.readFileSync(`/proc/${n}/cmdline`, "utf8").replace(/\0/g, " ")
+      return cmd.includes(needle)
+    }
+  } catch {
+    // 落到 ps（macOS）
+  }
+  if (process.platform === "darwin") {
+    try {
+      const r = spawnSync("ps", ["-p", String(n), "-o", "command="], { encoding: "utf8", timeout: 3000 })
+      return r.status === 0 && String(r.stdout || "").includes(needle)
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+export function killProcessTree(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
+  if (process.platform === "win32") {
+    try {
+      const r = spawnSync("taskkill", ["/PID", String(n), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 8000 })
+      if (r.status === 0) return true
+    } catch {
+      // 下面再用存活探测兜底
+    }
+    try {
+      process.kill(n, 0)
+      return false
+    } catch {
+      return true
+    }
+  }
+  try {
+    process.kill(n, "SIGKILL")
+    return true
+  } catch {
+    return false
+  }
 }
 
 async function httpJson(url, init, timeoutMs) {
@@ -92,6 +227,7 @@ class CdpSocket {
   }
 
   async open() {
+    assertLoopbackWs(this.wsUrl)
     const ws = new WebSocket(this.wsUrl)
     this.ws = ws
     await new Promise((resolve, reject) => {
@@ -247,6 +383,8 @@ export class ChromiumTransport {
     this.wsUrl = ""
     this.tabs = new Map() // origin → CdpSocket
     this.origin = ""
+    this.profileDir = ""
+    this.tempProfile = ""
     // 空闲收工：没有请求在跑就先等着，等满 idleMs 再关掉，别让它整晚占着内存
     this.idle = createIdleCloser({ idleMs, onIdle: () => this.close() })
   }
@@ -272,9 +410,12 @@ export class ChromiumTransport {
     const previous = this.#readEndpoint()
     if (!previous) return false
     if (!(await this.#probeEndpoint(previous))) return false
+    const proxyNow = await this.#proxyUrl()
+    if (String(previous.proxy || "") !== String(proxyNow)) return false
     this.port = previous.port
     this.wsUrl = previous.wsUrl
     this.proc = null
+    this.profileDir = previous.profileDir
     return true
   }
 
@@ -286,21 +427,29 @@ export class ChromiumTransport {
     // 也避开「上一个进程还占着 profile」这个最常见的启动失败。
     if (await this.#attachExisting()) return
 
-    // profile 被占（另一个 magpie 宿主、或上一轮没退干净）时，用一次性 profile 重来一次
-    const profiles = [this.stateDir ? path.join(this.stateDir, "chromium-profile") : null, null]
+    // profile 被占（另一个 magpie 宿主、或上一轮没退干净）时，用一次性临时 profile 重来一次。
+    // 绝不允许退回到用户默认浏览器 profile（会碰到用户自己的 cookie 与正在用的窗口）。
+    const primary = this.stateDir ? path.join(this.stateDir, "chromium-profile") : ""
+    const tempDir = path.join(os.tmpdir(), `dia-chromium-${process.pid}-${Date.now()}`)
+    const profiles = primary ? [primary, tempDir] : [tempDir]
     let lastError = null
     for (const profileDir of profiles) {
       try {
         await this.#spawnWith(profileDir)
-        this.#writeEndpoint({ port: this.port, wsUrl: this.wsUrl, pid: this.proc?.pid })
+        this.profileDir = profileDir
+        if (profileDir === tempDir) this.tempProfile = tempDir
+        this.#writeEndpoint({
+          port: this.port,
+          wsUrl: this.wsUrl,
+          pid: this.proc?.pid,
+          profileDir,
+          proxy: await this.#proxyUrl(),
+          createdAt: Date.now(),
+        })
         return
       } catch (err) {
         lastError = err
-        try {
-          this.proc?.kill()
-        } catch {
-          // ignore
-        }
+        this.#killOwned()
         this.proc = null
         this.wsUrl = ""
       }
@@ -317,7 +466,15 @@ export class ChromiumTransport {
     if (!file) return null
     try {
       const raw = JSON.parse(fs.readFileSync(file, "utf8"))
-      if (Number.isInteger(raw?.port) && typeof raw?.wsUrl === "string") return raw
+      if (!Number.isInteger(raw?.port) || raw.port <= 0 || !isLoopbackWebSocket(raw?.wsUrl)) return null
+      if (!Number.isInteger(raw?.pid) || raw.pid <= 0) return null
+      if (typeof raw?.profileDir !== "string" || !raw.profileDir) return null
+      const stateRoot = this.stateDir ? path.resolve(this.stateDir) : ""
+      const primary = stateRoot ? path.resolve(stateRoot, "chromium-profile") : ""
+      const isOwnProfile = primary && path.resolve(raw.profileDir) === primary
+      const isTempOwn = path.basename(path.resolve(raw.profileDir)).startsWith("dia-chromium-")
+      if (!isOwnProfile && !isTempOwn) return null
+      return raw
     } catch {
       // 没有或坏了
     }
@@ -328,20 +485,40 @@ export class ChromiumTransport {
     const file = this.#endpointFile()
     if (!file) return
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true })
-      fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 })
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+      const tmp = `${file}.${process.pid}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 })
+      try {
+        fs.renameSync(tmp, file)
+      } catch {
+        fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 })
+        try {
+          fs.rmSync(tmp, { force: true })
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       // 只读盘也能跑
     }
   }
 
   async #probeEndpoint(record) {
+    if (!record || !isLoopbackWebSocket(record.wsUrl)) return false
     try {
       const version = await httpJson(`http://127.0.0.1:${record.port}/json/version`, {}, 1_500)
-      return typeof version?.webSocketDebuggerUrl === "string"
+      if (typeof version?.webSocketDebuggerUrl !== "string") return false
+      if (version.webSocketDebuggerUrl !== record.wsUrl) return false
+      if (!isLoopbackWebSocket(version.webSocketDebuggerUrl)) return false
     } catch {
       return false
     }
+    try {
+      process.kill(Number(record.pid), 0)
+    } catch {
+      return false
+    }
+    return true
   }
 
   /**
@@ -351,10 +528,14 @@ export class ChromiumTransport {
    */
   async #proxyUrl() {
     const env = process.env
+    if (env.DIA_NO_BROWSER_PROXY) return ""
     const raw = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || ""
     const pick = String(raw).trim()
-    if (pick && /^https?:/i.test(pick)) return pick.replace(/\/+$/, "")
-    if (env.DIA_NO_BROWSER_PROXY) return ""
+    if (pick) {
+      if (/^https?:/i.test(pick)) return pick.replace(/\/+$/, "")
+      if (/^socks5h?:/i.test(pick)) return pick.replace(/^socks5h:/i, "socks5:").replace(/\/+$/, "")
+      throw new DiaError("代理地址协议不支持（只认 http/https/socks5）。", { code: CODES.CHROMIUM })
+    }
     const host = "127.0.0.1"
     const port = 7897
     if (await tcpReachable(host, port)) return `http://${host}:${port}`
@@ -363,12 +544,14 @@ export class ChromiumTransport {
 
   async #spawnWith(profileDir) {
     const proxyUrl = await this.#proxyUrl()
+    this.profileDir = profileDir
     // port=0：让浏览器自己挑一个空闲端口，再把真实端口写进 profile 里的
     // DevToolsActivePort。固定/随机端口都会撞，这一点本地几个插件都踩过。
     const portFileCandidate = profileDir ? path.join(profileDir, "DevToolsActivePort") : ""
     const args = [
       "--headless=new",
       "--remote-debugging-port=0",
+      "--remote-debugging-address=127.0.0.1",
       "--disable-blink-features=AutomationControlled",
       "--no-first-run",
       "--no-default-browser-check",
@@ -379,7 +562,7 @@ export class ChromiumTransport {
       "--disable-features=Translate,BackForwardCache",
       "--hide-scrollbars",
       "--mute-audio",
-      ...(profileDir ? [`--user-data-dir=${profileDir}`] : []),
+      `--user-data-dir=${profileDir}`,
       // 浏览器有自己的 PAC/直连策略，必须显式告诉它出口在哪，
       // 否则它可能绕过代理：同一个地址 curl 通、浏览器 403 就是这么来的。
       ...(proxyUrl ? [`--proxy-server=${proxyUrl}`, "--proxy-bypass-list=<-loopback>"] : []),
@@ -432,6 +615,7 @@ export class ChromiumTransport {
 
   async #openTab(origin) {
     const info = await httpJson(`http://127.0.0.1:${this.port}/json/new?about:blank`, { method: "PUT" }, 5_000)
+    assertLoopbackWs(info.webSocketDebuggerUrl)
     const tab = await new CdpSocket(info.webSocketDebuggerUrl).open()
     await tab.send("Page.enable")
     await tab.send("Runtime.enable")
@@ -550,6 +734,12 @@ export class ChromiumTransport {
     const run = async () => {
       const tab = await this.#ensureTab(origin, { launch })
       const requestId = crypto.randomUUID()
+      // CDP evaluate 可能超时但页面脚本已经执行并发出 fetch：发脚本前就按「可能已发出」算
+      const dispatched = true
+      const mark = (err) => {
+        if (err && typeof err === "object") err.dispatched = dispatched
+        return err
+      }
       await tab.send("Runtime.evaluate", {
         expression: PAGE_SCRIPT(requestId, url, method, headers, bodyBuf.toString("base64")),
         returnByValue: true,
@@ -575,22 +765,24 @@ export class ChromiumTransport {
             break
           }
         } catch (err) {
-          throw new DiaError(`Chromium 通道中断：${err.message}`, { code: CODES.CHROMIUM })
+          throw mark(new DiaError(`Chromium 通道中断：${err.message}`, { code: CODES.CHROMIUM }))
         }
         await sleep(80)
       }
-      if (!head) throw new DiaError("浏览器通道没在 45 秒内拿到响应状态。", { code: CODES.TIMEOUT })
+      if (!head) throw mark(new DiaError("浏览器通道没在 45 秒内拿到响应状态。", { code: CODES.TIMEOUT }))
       if (head.state === "error") {
         const text = String(head.error || "")
         // 页面里 fetch 抛 "Failed to fetch" 只有三种原因：跨源被拒、CSP 拦了、
         // 或者落地的根本是一个 Cloudflare 拦截页（它的 CSP 不许再发请求）。
         if (/failed to fetch|networkerror|load failed/i.test(text)) {
-          throw new DiaError(
-            "浏览器页面里的 fetch 被拒（Failed to fetch）：落地的多半是 Cloudflare 拦截页，或跨源被 CSP 挡住。先确认出口 IP 没被 Dia 后端封掉。",
-            { code: CODES.BLOCKED },
+          throw mark(
+            new DiaError(
+              "浏览器页面里的 fetch 被拒（Failed to fetch）：落地的多半是 Cloudflare 拦截页，或跨源被 CSP 挡住。先确认出口 IP 没被 Dia 后端封掉。",
+              { code: CODES.BLOCKED },
+            ),
           )
         }
-        throw new DiaError(`浏览器里请求失败：${text}`, { code: CODES.CHROMIUM })
+        throw mark(new DiaError(`浏览器里请求失败：${text}`, { code: CODES.CHROMIUM }))
       }
 
       const respHeaders = new Headers()
@@ -610,6 +802,12 @@ export class ChromiumTransport {
       // 以前这里写 this.timeoutMs，取到的是 undefined，超时判断等于永远不触发。
       const transport = this
       let stopped = false
+      let leftOnce = false
+      const leaveOnce = () => {
+        if (leftOnce) return
+        leftOnce = true
+        transport.idle.leave()
+      }
       const stream = new ReadableStream({
         async start(controller) {
           const deadline = Date.now() + transport.timeoutMs
@@ -664,8 +862,8 @@ export class ChromiumTransport {
               await sleep(80)
             }
           } finally {
-            // 这一段搬完才开始算空闲；提前退出也算
-            transport.idle.leave()
+            // 这一段搬完才开始算空闲；提前退出也算（只减一次，防止 cancel+finally 双重 leave）
+            leaveOnce()
           }
         },
         cancel() {
@@ -674,7 +872,7 @@ export class ChromiumTransport {
           tab
             .send("Runtime.evaluate", { expression: `window.__diaAbort && window.__diaAbort(${JSON.stringify(requestId)})`, returnByValue: true })
             .catch(() => {})
-          transport.idle.leave()
+          leaveOnce()
         },
       })
 
@@ -693,6 +891,23 @@ export class ChromiumTransport {
     }
   }
 
+  #killOwned(child = this.proc, pid = child?.pid || 0, profileDir = this.profileDir) {
+    if (!pid) return false
+    // 自己 spawn 的 child 句柄还没退出时，本身就是归属证明；不需要再查命令行
+    const ownedByHandle = Boolean(child && child.exitCode === null)
+    if (!ownedByHandle && !verifyOwnedProcess(pid, profileDir)) return false
+    if (process.platform !== "win32") {
+      try {
+        if (child) child.kill("SIGKILL")
+        else process.kill(pid, "SIGKILL")
+        return true
+      } catch {
+        return false
+      }
+    }
+    return killProcessTree(pid)
+  }
+
   /** 收工：关掉**自己起的**浏览器（连子进程一起）并抹掉端点记录。复用来的不杀。 */
   close() {
     this.idle.dispose()
@@ -708,19 +923,27 @@ export class ChromiumTransport {
 
     const child = this.proc
     const pid = child?.pid || 0
+    const profileDir = this.profileDir
+    const tempProfile = this.tempProfile
     this.proc = null
     this.port = 0
     this.wsUrl = ""
-    if (pid) {
-      try {
-        if (process.platform === "win32") {
-          // TerminateProcess 不带走子进程，渲染进程会变孤儿继续占内存 —— 按树杀
-          spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {})
-        } else {
-          child.kill("SIGKILL")
+    this.profileDir = ""
+    this.tempProfile = ""
+    if (pid) this.#killOwned(child, pid, profileDir)
+    if (tempProfile) {
+      for (let i = 0; i < 5; i++) {
+        try {
+          fs.rmSync(tempProfile, { recursive: true, force: true })
+          break
+        } catch {
+          // Windows 上刚 taskkill 完文件可能还被占：短暂重试
+          try {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+          } catch {
+            break
+          }
         }
-      } catch {
-        // 已经退了
       }
     }
     // 端点文件指的是这一台才删；别人起的浏览器把记录留着
@@ -737,3 +960,5 @@ export class ChromiumTransport {
     }
   }
 }
+
+export const _internal = { isLoopbackWebSocket, verifyOwnedProcess }

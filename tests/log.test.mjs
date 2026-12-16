@@ -48,3 +48,16 @@ test("info 默认不输出（DIA_DEBUG 未开），warn/error 总是输出", () 
   const warn = capture(() => log.warn("loud", { a: 1 }))
   assert.match(warn, /loud/)
 })
+
+test("嵌套对象与值里的凭据也会被打码，不只看顶层 key", () => {
+  const out = capture(() =>
+    log.warn("nested", {
+      detail: { access_token: "abc", nested: { email: "a@b.com" } },
+      note: "Bearer abcdefghijklmnop",
+      callback: "https://x/sso?code=secretcode&state=xyz",
+      list: [{ cookie: "c" }],
+    }),
+  )
+  assert.doesNotMatch(out, /abc|a@b\.com|secretcode|Bearer abcdef/)
+  assert.match(out, /\[redacted\]/)
+})

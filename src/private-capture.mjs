@@ -3,18 +3,20 @@
  * 里**跟额度有关**的字段记下来。
  *
  * 为什么需要：我们下过「额度读不到」的结论，但那个结论只找过账号域。
- * 上游的聊天响应里带着 `session_metadata`，Tasks 用量很可能就在里面 —— 不看一眼就断言没有，
+ * 上游的聊天响应里带着 `session_metadata`，Tasks 用量可能就在里面 —— 不看一眼就断言没有，
  * 是拿「没找到」当「不存在」。
  *
  * 安全边界（这几条比功能重要）：
- *   · 只记 **key 匹配** `/task|quota|usage|limit|remain|credit|balance/i` 的标量字段；
+ *   · 默认关闭；只有显式设 `DIA_CAPTURE_PRIVATE=1` 才写文件；
+ *   · 只记 **key 匹配** `/task|quota|usage|limit|remain|credit|balance/i` 的数值/布尔字段，
+ *     以及事件顶层字段名；不记字符串值（可能夹带正文/邮箱/凭据）；
  *   · 绝不记对话正文、prompt、回复、token、邮箱、设备签名；
- *   · 一行一个 JSON，最多 60 行，超了从头截断；文件权限 0600；
- *   · 设 `DIA_CAPTURE_PRIVATE=0` 可以整体关掉（默认开着，因为它只记录几个数字）。
+ *   · 一行一个 JSON，最多 60 行，超了从头截断；文件权限 0600，原子写。
  */
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { atomicWriteFile } from "./state-file.mjs"
 
 const INTEREST = /task|quota|usage|limit|remain|credit|balance/i
 const MAX_LINES = 60
@@ -25,26 +27,34 @@ function stateFile() {
 }
 
 function enabled() {
-  return process.env.DIA_CAPTURE_PRIVATE !== "0"
+  return process.env.DIA_CAPTURE_PRIVATE === "1"
 }
 
-/** 递归挑出关心的标量字段（不碰字符串内容，只留数字与短枚举）。 */
+/** 递归挑出关心的数值/布尔字段（字符串值一律不记）。 */
 export function pickInteresting(node, trail = "", depth = 0, out = {}) {
   if (!node || typeof node !== "object" || depth > 5) return out
   for (const [key, value] of Object.entries(node)) {
-    const path = trail ? `${trail}.${key}` : key
+    const p = trail ? `${trail}.${key}` : key
     if (value && typeof value === "object") {
-      pickInteresting(value, path, depth + 1, out)
+      pickInteresting(value, p, depth + 1, out)
       continue
     }
-    if (!INTEREST.test(path) && !INTEREST.test(key)) continue
-    if (typeof value === "number" || typeof value === "boolean") out[path] = value
-    else if (typeof value === "string" && value.length <= 40) out[path] = value
+    if (!INTEREST.test(p) && !INTEREST.test(key)) continue
+    if (typeof value === "number" || typeof value === "boolean") out[p] = value
+    // 字符串值不落盘：即使是短字符串也可能夹带业务文本
   }
   return out
 }
 
-/** 记一条。没有关心的字段就什么都不写 —— 不要让文件里塞满空记录。 */
+function readLines() {
+  try {
+    return fs.readFileSync(stateFile(), "utf8").split("\n").filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/** 记一条。没有关心的字段也要留字段名脚印，但不写值。 */
 export function capturePrivateEvent(event, payload) {
   if (!enabled()) return null
   let data
@@ -54,22 +64,13 @@ export function capturePrivateEvent(event, payload) {
     return null
   }
   const fields = pickInteresting(data)
-  // 没有关心的字段也要留个脚印：只记**字段名**，不记值。
-  // 否则「没抓到」和「这个事件根本没出现」分不开，等于什么都没证。
   const keys = data && typeof data === "object" ? Object.keys(data).slice(0, 30) : []
   const record = { t: new Date().toISOString(), event, keys, fields }
-  const file = stateFile()
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-    let lines = []
-    try {
-      lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
-    } catch {
-      lines = []
-    }
+    const lines = readLines()
     lines.push(JSON.stringify(record))
-    if (lines.length > MAX_LINES) lines = lines.slice(-MAX_LINES)
-    fs.writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 })
+    const kept = lines.length > MAX_LINES ? lines.slice(-MAX_LINES) : lines
+    atomicWriteFile(stateFile(), kept.join("\n") + "\n", { mode: 0o600 })
   } catch {
     // 写不进去不影响主链路
   }

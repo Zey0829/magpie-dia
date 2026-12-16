@@ -9,6 +9,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { ChromiumTransport, findChromiumBinary } from "../src/chromium.mjs"
+import { acquireProbeSlot } from "../src/brake.mjs"
 
 const stateDir = process.argv[2] || fs.mkdtempSync(path.join(os.tmpdir(), "dia-smoke-"))
 const binary = findChromiumBinary()
@@ -47,15 +48,21 @@ try {
   // 上游按出口 IP 封的时候，真浏览器也过不去，那是环境问题不是插件问题。
   let apiVerdict = ""
   try {
-    const api = await transport.fetch("https://ai-service.diabrowser.engineering/claude/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: Buffer.from(JSON.stringify({})),
-    })
-    const apiBody = await api.text()
-    const cloudflare = /attention required|just a moment|cf-error|have been blocked/i.test(apiBody)
-    apiVerdict = cloudflare ? "blocked-by-cloudflare" : `reachable status=${api.status}`
-    console.log(`ADVISORY api: ${apiVerdict}`)
+    const slot = acquireProbeSlot(stateDir)
+    if (!slot.ok) {
+      apiVerdict = slot.reason === "cooldown" || slot.reason === "busy" ? "skipped-by-brake" : `skipped-${slot.reason || "unknown"}`
+      console.log(`ADVISORY api: ${apiVerdict}`)
+    } else {
+      const api = await transport.fetch("https://ai-service.diabrowser.engineering/claude/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({})),
+      })
+      const apiBody = await api.text()
+      const cloudflare = /attention required|just a moment|cf-error|have been blocked/i.test(apiBody)
+      apiVerdict = cloudflare ? "blocked-by-cloudflare" : `reachable status=${api.status}`
+      console.log(`ADVISORY api: ${apiVerdict}`)
+    }
   } catch (err) {
     apiVerdict = /blocked|拦截|Failed to fetch/i.test(String(err?.message)) ? "blocked-by-cloudflare" : String(err?.message)
     console.log(`ADVISORY api: ${apiVerdict}`)

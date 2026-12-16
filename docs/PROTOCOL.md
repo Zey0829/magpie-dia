@@ -102,6 +102,15 @@ AAD_resp = label ‖ 00 01 ‖ context ‖ u64(4)‖"POST" ‖ u64(len)‖path �
 content_block_stop / message_delta / message_stop`。另有几个 Dia 私有事件
 （`safety_check_result`、`session_metadata` 等）本插件直接丢弃。
 
+### 响应头与空回合（0.1.1 同步）
+
+- 响应头 `x-bcny-encryption-context` 存在但解析失败 → 记 `response-context-invalid`，返回 `dia_watchtower`；缺失时仍沿用旧回退行为（用请求时的 context 尝试解密），不是硬报错。
+- `x-response-encrypted: false` 时按明文 SSE 透传。
+- 解不开的帧会被丢弃并记 `log.warn("sse-dropped", { dropped, frames })`；若一帧都没解开，缓存密钥会被清除，下次重新协商。
+- **空回合**：200 但只有 `message_start` + 私有事件（没有内容块/收尾事件）时，流式响应补发 `message_delta(stop_reason=end_turn, output_tokens=0)` + `message_stop`，并记 `log.warn("empty-turn", { events })`；非流式返回空 `content` 的 message；**不重试**。
+- 工具桥接改为增量化流式：正文逐段发出，只保留可能是桥接标签开头的尾巴，不再等整条流结束。
+- `count_tokens` 请求本地估算 `ceil(len/3.6)`，响应带 `x-magpie-estimated: 1`（上游独立端点形状未证实）。
+
 ⚠ 请求体里我方**没有** `session_metadata` 这个顶层字段。dia2api 文档记录的真机 body 有它
 （该文档里那份用户提供的抓包，内容是 DLP 风控态与 `backend_hint`）。我们不发它也能聊通，
 但它是不是必需项**未验证**。
@@ -109,7 +118,7 @@ content_block_stop / message_delta / message_stop`。另有几个 Dia 私有事�
 **2026-12-09 我方自己取样**（用的是自己的取样器，不是抓包）：一次真实对话的 5 个
 `session_metadata` 事件，顶层字段只有 `backend_hint`，**没有任何用量/额度字段**。
 也就是说「Tasks 用量藏在聊天响应里」这个猜想被否掉了。
-取样文件在 `~/.config/magpie/dia/private-events.jsonl`（只记事件名与字段名，不记值）。
+取样文件在 `~/.config/magpie/dia/private-events.jsonl`（只记数值/布尔与字段名，不记字符串值；**0.1.1 起默认关闭**，只有设 `DIA_CAPTURE_PRIVATE=1` 才写）。
 
 ## 请求头（聊天）
 
@@ -155,7 +164,20 @@ body: {}
 
 **我方验证到哪一档**：2026-12-09 在本机宿主里用真账号调这个端点，读到 `trialLimit`
 （`trial-2026-07-b`），账号卡片显示「试用额度 · 已用 1%」。方法、路径、字段都对得上，
-不是「抄完就算」。那 9 条 GET 候选路径留在代码里当兜底，不是主路径。
+不是「抄完就算」。
+
+**0.1.1 行为**：默认只打一次 `POST /subscription/v2/usage`；404/5xx 直接按 `dia_quota` 返回，不再扇出 9 条 GET。旧 9 条 GET 候选只在 `DIA_USAGE_LEGACY_FALLBACK=1` 时启用。额度读取走风控账本与缓存（成功 60 秒、失败 5 秒、并发合并，按账号指纹分 key）。
+
+## 470 响应体与分类（0.1.1 同步）
+
+上游 470 的 body 可能同时带 `code=suspicious_activity` 与 `message` 文本。插件**先看 message**：
+
+| message 特征 | 分类 | 落盘冷却 | 映射错误 |
+|---|---|---|---|
+| 含 `counterabuse` | 传输层 | 10 分钟（连续被拒翻倍到 20 分钟） | `dia_counterabuse` 470 |
+| 含 `account_mining` / `ai_farming` / `brute_forcing` / `bot_identity`，或只有 `suspicious_activity` | 账号级 | 60 分钟（连续被拒翻倍到 120 分钟） | `dia_banned` 470 |
+
+403 Cloudflare → `dia_blocked` 403，静默 3 分钟（翻倍到 6 分钟）。聊天、登录共用 `chat-brake.json`（按账号/邮箱分开落盘，跨短命宿主生效）；额度用独立 `usage:` 键冷却，不连坐聊天；续期用 `refresh-brake.json`；`doctor --probe` 与 `smoke-transport` 共用 `probe-brake.json`（先占位再发请求，10 分钟冷却）。401/403/470 不跨 hop 重试，已发出（dispatched）后的超时/CDP 中断不重发。
 
 ## 出口（这一条是本机实测加的）
 

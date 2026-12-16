@@ -184,10 +184,9 @@ export function buildUsageResponse(payloads) {
 }
 
 /**
- * 这一类错误要继续问下去就是错的：
- *   · `no-launch` —— 没有可复用的浏览器，换哪个路径都一样；
- *   · 403 / 470  —— 上游**已经回答过**了，换路径重发只是再撞一次。
- * 实测：不加这道闸时，每次额度轮询打 6 个请求（1 个正式 + 5 个兜底猜测）。
+ * 上游已经回答过就收手：403/470/401/429 都直接抛出，交上层按风控/登录处理。
+ * 其它非 2xx（404、5xx 等）也立即停，不再扇出 9 条已知全 404 的 GET 候选路径。
+ * 旧候选路径只在显式设 DIA_USAGE_LEGACY_FALLBACK=1 时启用。
  */
 function mustStop(err) {
   if (err?.reason === "no-launch") return true
@@ -195,18 +194,55 @@ function mustStop(err) {
     err?.code === CODES.BLOCKED ||
     err?.code === CODES.COUNTERABUSE ||
     err?.code === CODES.BANNED ||
-    // 401：token 过期或失效，换路径也一样，先让续期去处理
     err?.code === CODES.UNAUTHORIZED ||
     err?.code === CODES.RATE_LIMITED
   )
 }
 
-export async function fetchUsage({ transport, token, device, signal }) {
+function statusError(status, text) {
+  if (status === 470) {
+    const kind = classify470(text)
+    if (kind === "banned") {
+      return new DiaError("额度接口回了 470（账号级可疑活动）。若聊天还正常，就是传输层；否则换账号。", {
+        code: CODES.BANNED,
+        status: 470,
+      })
+    }
+    return new DiaError("额度接口回了 470（counterabuse）。已停止继续请求，等冷却结束再试。", {
+      code: CODES.COUNTERABUSE,
+      status: 470,
+    })
+  }
+  if (status === 403) {
+    return new DiaError("额度接口被 Cloudflare 挡住（403）：出口 IP 被拒，换个节点再试。", {
+      code: CODES.BLOCKED,
+      status: 403,
+    })
+  }
+  if (status === 401) {
+    return new DiaError("额度接口回了 401：登录态过期。", { code: CODES.UNAUTHORIZED, status: 401 })
+  }
+  if (status === 429) {
+    return new DiaError("额度接口回了 429：上游限流。", { code: CODES.RATE_LIMITED, status: 429 })
+  }
+  return null
+}
+
+export async function fetchUsage({
+  transport,
+  token,
+  device,
+  signal,
+  legacyFallback = process.env.DIA_USAGE_LEGACY_FALLBACK === "1",
+} = {}) {
   const payloads = []
   const seen = []
+  let requests = 0
+  let stoppedHard = false
 
-  // ① 已知端点：POST + 设备签名（GET 猜路径全 404 的教训见 docs/GAPS-AND-METHODS.md）
+  // ① 唯一主路径：POST + 设备签名头（GET 猜路径全 404 的教训见 docs/GAPS-AND-METHODS.md）
   try {
+    requests += 1
     const res = await transport.fetch(AUTH_ORIGIN + SUBSCRIPTION_USAGE_PATH, {
       method: "POST",
       headers: accountHeaders({ token, deviceHeader: device.signedHeader() }),
@@ -221,56 +257,55 @@ export async function fetchUsage({ transport, token, device, signal }) {
       } catch {
         seen.push(`${SUBSCRIPTION_USAGE_PATH} 非 JSON`)
       }
-    } else if (res.status === 470) {
-      const text = await res.text().catch(() => "")
-      if (classify470(text) === "banned") {
-        throw new DiaError("额度接口回了 470（可疑活动）。若聊天还正常，就是传输层；否则换账号。", {
-          code: CODES.BANNED,
-          status: 470,
-        })
-      }
-      seen.push(`${SUBSCRIPTION_USAGE_PATH} 470`)
     } else {
+      const text = await res.text().catch(() => "")
       seen.push(`${SUBSCRIPTION_USAGE_PATH} ${res.status}`)
+      const err = statusError(res.status, text)
+      if (err) {
+        stoppedHard = true
+        throw err
+      }
     }
   } catch (err) {
-    if (mustStop(err)) throw err
-    seen.push(`${SUBSCRIPTION_USAGE_PATH} ${String(err?.message || err).slice(0, 40)}`)
+    if (mustStop(err) || stoppedHard) throw err
+    seen.push(`${SUBSCRIPTION_USAGE_PATH} network`)
   }
   const first = buildUsageResponse(payloads)
   if (first) return first
 
-  for (const pathName of CANDIDATE_PATHS) {
-    try {
-      const res = await transport.fetch(AUTH_ORIGIN + pathName, {
-        method: "GET",
-        headers: accountHeaders({ token, deviceHeader: device.signedHeader() }),
-        signal,
-      })
-      if (!res.ok) {
-        seen.push(`${pathName} ${res.status}`)
-        continue
-      }
-      const text = await res.text()
+  if (legacyFallback && !stoppedHard) {
+    for (const pathName of CANDIDATE_PATHS) {
       try {
-        payloads.push(JSON.parse(text))
-        seen.push(`${pathName} 200`)
-      } catch {
-        seen.push(`${pathName} 非 JSON`)
+        requests += 1
+        const res = await transport.fetch(AUTH_ORIGIN + pathName, {
+          method: "GET",
+          headers: accountHeaders({ token, deviceHeader: device.signedHeader() }),
+          signal,
+        })
+        if (!res.ok) {
+          seen.push(`${pathName} ${res.status}`)
+          const err = statusError(res.status, "")
+          if (err) throw err
+          continue
+        }
+        const text = await res.text()
+        try {
+          payloads.push(JSON.parse(text))
+          seen.push(`${pathName} 200`)
+        } catch {
+          seen.push(`${pathName} 非 JSON`)
+        }
+      } catch (err) {
+        if (mustStop(err)) throw err
+        seen.push(`${pathName} network`)
       }
-    } catch (err) {
-      if (mustStop(err)) throw err
-      seen.push(`${pathName} ${String(err?.message || err).slice(0, 40)}`)
+      const early = buildUsageResponse(payloads)
+      if (early) return early
     }
-    // 已经拿到能算出数的，就不用再问了
-    const early = buildUsageResponse(payloads)
-    if (early) return early
   }
   const built = buildUsageResponse(payloads)
   if (built) return built
-  // 卡片上的文案要短、不带数字（会被当成额度读数），所以状态码走日志：
-  // 用户看一句话，排查的人看一行 JSON。
-  log.warn("usage-unavailable", { seen: seen.slice(0, 6).join(" | ") })
+  log.warn("usage-unavailable", { seen: seen.slice(0, 6).join(" | "), requests })
   throw new DiaError("在 Dia 设置 → Usage 里看", {
     code: CODES.QUOTA,
   })

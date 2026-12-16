@@ -18,7 +18,7 @@ if (!/^\d+\.\d+\.\d+$/.test(pkg.version)) note(`版本号不是语义化：${pkg
 if (pkg.type !== "module") note('type 必须是 "module"')
 if (pkg.main !== "./index.mjs") note("main 必须指向 ./index.mjs")
 if (!pkg.license) note("缺 license")
-for (const file of ["index.mjs", "README.md", "ERROR-CODES.md", "LICENSE"]) {
+for (const file of ["index.mjs", "README.md", "ERROR-CODES.md", "LICENSE", "assets/icon.svg"]) {
   if (!pkg.files.includes(file)) note(`files 里缺 ${file}`)
 }
 
@@ -91,7 +91,11 @@ if (hooks.auth.options !== undefined) {
   note("auth.options 不该存在：真浏览器通道 / 工具过滤 / 工具桥接是行为，不是用户偏好")
 }
 const entryText = read("index.mjs")
-for (const marker of ["createRejectionBrake", "browserLogin", "createBridgeRewriter"]) {
+if (hooks.auth.keepAlive !== false) note("auth.keepAlive 应为 false：别让宿主后台自动续期拉起浏览器")
+const risk = pkg.magpie?.providers?.dia?.risk
+if (typeof risk !== "string" || risk.trim().length === 0) note("providers.dia.risk 缺失：封号风险徽章与首次登录提示需要它")
+else if (risk.length > 300 || /[\u0000-\u001f\u007f]/.test(risk)) note("providers.dia.risk 必须是 ≤300 字符的单行纯文本")
+for (const marker of ["createRejectionBrake", "browserLogin", "createBridgeRewriter", "chatBrakes"]) {
   if (!entryText.includes(marker)) note(`index.mjs 没用上 ${marker}`)
 }
 const brake = read("src/brake.mjs")
@@ -101,6 +105,7 @@ if (!/counterabuse/.test(brake) || !/blocked/.test(brake)) note("src/brake.mjs �
 const sources = ["index.mjs", ...fs.readdirSync(path.join(root, "src")).map((f) => path.join("src", f))]
 const banned = [
   [/console\.log\(/g, "调试输出留在源码里（会写进宿主 stderr）"],
+  [/console\.warn\(/g, "裸 console.warn 绕过 log 脱敏"],
   [/TODO|FIXME/g, "未完成的 TODO"],
   [/sk-[A-Za-z0-9]{16,}/g, "疑似硬编码 API key"],
   [/eyJ[A-Za-z0-9_-]{20,}/g, "疑似硬编码 JWT"],

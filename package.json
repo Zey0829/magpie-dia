@@ -1,6 +1,6 @@
 {
   "name": "magpie-dia",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "magpie 供应商插件：把 Dia 浏览器（diabrowser.com/forwork）自带的 Claude 模型接进 magpie —— 邮箱 SSO 登录、Watchtower 端到端加密、真浏览器最后一跳、流式与工具桥接。非官方。",
   "type": "module",
   "main": "./index.mjs",
@@ -11,6 +11,7 @@
     "scripts",
     "docs",
     "README.md",
+    "assets/icon.svg",
     "ERROR-CODES.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -40,7 +41,9 @@
     "check": "node scripts/check.mjs",
     "smoke": "node scripts/smoke-transport.mjs",
     "diff": "node scripts/diff-vendor.mjs",
-    "doctor": "node scripts/doctor.mjs"
+    "doctor": "node scripts/doctor.mjs",
+    "contract": "node scripts/contract-snapshot.mjs",
+    "mutation": "node scripts/mutation-check.mjs"
   },
   "magpie": {
     "name": "Dia",
@@ -54,7 +57,8 @@
       "dia": {
         "id": "dia",
         "name": "Dia",
-        "website": "https://www.diabrowser.com/forwork"
+        "website": "https://www.diabrowser.com/forwork",
+        "risk": "非官方：走 Dia 浏览器私有协议，用你自己的 Dia 账号登录。上游有反滥用策略，可能限流或封号（470），风险自担。插件不会在收到 403/470 后自动重试。"
       }
     }
   },

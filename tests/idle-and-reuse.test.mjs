@@ -110,9 +110,18 @@ test("只复用不新起：上一轮留下的端点还活着就挂上去，且�
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   const port = server.address().port
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "dia-reuse-live-"))
+  const oldProxy = process.env.DIA_NO_BROWSER_PROXY
+  process.env.DIA_NO_BROWSER_PROXY = "1"
   fs.writeFileSync(
     path.join(stateDir, "cdp-endpoint.json"),
-    JSON.stringify({ port, wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, pid: 999999 }),
+    JSON.stringify({
+      port,
+      wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+      pid: process.pid,
+      profileDir: path.join(stateDir, "chromium-profile"),
+      proxy: "",
+      createdAt: Date.now(),
+    }),
   )
   const transport = new ChromiumTransport({ stateDir, executablePath: path.join(stateDir, "nope.exe") })
   try {
@@ -126,6 +135,8 @@ test("只复用不新起：上一轮留下的端点还活着就挂上去，且�
     assert.equal(transport.port, port, "应当挂到已有端点上")
     assert.equal(transport.proc, null, "复用来的浏览器不归我们杀")
   } finally {
+    if (oldProxy === undefined) delete process.env.DIA_NO_BROWSER_PROXY
+    else process.env.DIA_NO_BROWSER_PROXY = oldProxy
     server.close()
   }
 })
